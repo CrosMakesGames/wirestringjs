@@ -21,7 +21,7 @@
 (function (root) {
   'use strict';
 
-  var VERSION = '0.4.0';
+  var VERSION = '0.4.1';
   var PING_MS = 25000;
   var POLL_WAIT_MS = 10000;   // how long /poll may hold open waiting for news
   var POLL_GAP_MS = 250;      // pause between two polls
@@ -159,6 +159,9 @@
     this.joined = false;
     this.members = [];
     this.history = [];
+    // newest seq already delivered to this room, so a replay of the log can
+    // never show a message twice
+    this.lastSeq = 0;
   }
   Room.prototype = Object.create(Emitter.prototype);
   Room.prototype.constructor = Room;
@@ -309,7 +312,6 @@
 
     this._queue = [];
     this._pending = Object.create(null);
-    this._echoes = Object.create(null);
     this._closing = false;
     this._retry = 0;
     this._lastPong = 0;
@@ -689,6 +691,9 @@
       })
       .catch(function (err) {
         self._debug('send failed', err);
+        // nothing was added locally, so say it out loud rather than let the
+        // message vanish without a trace
+        self.emit('send:failed', { t: message.t, room: message.room || null, text: message.text || null });
       });
   };
 
@@ -804,26 +809,10 @@
     var body = String(text == null ? '' : text);
     if (!body.trim()) return this;
 
-    var nonce = makeId('m');
-    this._send({ t: 'chat', room: room.name, text: body, nonce: nonce });
-
-    // HTTP polling has no push, so show the message right away and drop the
-    // server copy when it comes back around.
-    if (this.transport === 'poll' && this.connected) {
-      this._echoes[nonce] = true;
-      var echoed = {
-        type: 'chat',
-        room: room.name,
-        from: this.clientId,
-        name: this.name,
-        text: body,
-        at: Date.now(),
-        nonce: nonce,
-        local: true
-      };
-      room.emit('message', echoed);
-      this.emit('chat', echoed);
-    }
+    // Deliberately no local copy. The worker sends the message back to
+    // everyone including the sender, so there is exactly one thing that puts a
+    // line on the board and nothing to deduplicate against.
+    this._send({ t: 'chat', room: room.name, text: body });
     return this;
   };
 
@@ -931,11 +920,14 @@
         break;
       }
       case 'chat': {
-        if (event.nonce && this._echoes[event.nonce]) {
-          delete this._echoes[event.nonce];
-          break;
-        }
         var chatRoom = this._ensureRoom(event.room);
+        // joining hands over the room history, and the log replay can carry the
+        // same messages again. seq is the identity, so a message is shown once
+        // no matter which path reaches us first
+        if (typeof event.seq === 'number') {
+          if (chatRoom.lastSeq && event.seq <= chatRoom.lastSeq) break;
+          chatRoom.lastSeq = event.seq;
+        }
         chatRoom.history.push(event);
         if (chatRoom.history.length > 100) chatRoom.history.shift();
         chatRoom.emit('message', event);
@@ -1084,6 +1076,13 @@
     client: null,
 
     connectWorker: function (workerUrl, options) {
+      // One client per page. Connecting again (the Reconnect button, a retry
+      // after a bad URL) used to leave the old client polling forever, and two
+      // live clients both deliver every message, which looks like duplicates.
+      if (api.client) {
+        try { api.client.close(); } catch (err) { /* already gone */ }
+        api.client = null;
+      }
       var client = new Client(workerUrl, options);
       api.client = client;
       return client.connect();
