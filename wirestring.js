@@ -1,17 +1,26 @@
 /**
- * Wirestring.js v0.3.0 (phase 1)
- * ==============================
- * Realtime rooms + "true global variables" for static pages.
+ * Wirestring.js v0.6.0
+ * ====================
+ * Realtime rooms + "true global variables" for static pages, on as many
+ * Cloudflare Workers ("servers") as you can deploy.
  *
  *   <script src="https://cdn.jsdelivr.net/gh/crosmakesgames/wirestringjs@main/wirestring.js"></script>
  *
- *   await wirestring.connectWorker('https://your-worker.workers.dev', { name: 'crosby' });
- *   const room = await wirestring.connectRoom('lobby');
- *   room.on('message', (m) => console.log(m.name, m.text));
- *   room.send('hello world');
+ *   // one server
+ *   const home = await wirestring.connectWorker('https://home.workers.dev', { name: 'crosby' });
  *
- *   wirestring.global.newGlobal('round', 1);
- *   wirestring.global.getGlobal('round');   // 1, for everybody on this worker
+ *   // many servers, one per Cloudflare account, to stack the free daily allowance
+ *   const pool = await wirestring.connectServers([
+ *     'https://eu.workers.dev',
+ *     'https://us.workers.dev'
+ *   ], { name: 'crosby' });
+ *
+ *   // every function takes the server as its last argument: a handle, a URL,
+ *   // or the label you gave it. No argument means the default (first) server.
+ *   const room = await wirestring.connectRoom('lobby', home);
+ *   wirestring.send('hello', 'lobby', 'eu');
+ *   wirestring.global.newGlobal('round', 1, pool.servers[0]);
+ *   wirestring.global.getGlobal('round', 'us');   // each server has its own
  *
  * No build step, no dependencies. Works from a <script> tag, an inlined copy,
  * or an about:blank / proxied document. Falls back to HTTP polling when
@@ -21,13 +30,18 @@
 (function (root) {
   'use strict';
 
-  var VERSION = '0.4.2';
+  var VERSION = '0.6.0';
   var PING_MS = 25000;
-  var POLL_WAIT_MS = 10000;   // how long /poll may hold open waiting for news
+  // every check the worker makes while holding is a row read against the
+  // database's daily allowance, so hold as long as the worker allows: a quiet
+  // room then costs about a third of what it used to
+  var POLL_WAIT_MS = 15000;   // default hold, used until the worker says its own
+  var POLL_WAIT_MIN_MS = 1000;
+  var POLL_WAIT_MAX_MS = 30000;  // the worker caps this too; stay inside it
   var POLL_GAP_MS = 250;      // pause between two polls
-  // a held request that dies without an error would otherwise freeze the loop
-  // forever, which looks exactly like the page breaking
-  var POLL_GUARD_MS = POLL_WAIT_MS + 4000;
+  var POLL_GUARD_MS = 8000;   // grace on top of the hold before we give up
+  var PRESENCE_TOUCH_MS = 20000;  // heartbeat cadence, only when presence is on
+  var LIMIT_MAX_WAIT_MS = 600000; // longest we sit still before probing a limit
   var REQUEST_TIMEOUT_MS = 8000;
 
   /* ------------------------------------------------------------------ *
@@ -118,6 +132,13 @@
     if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
     // people paste the /health URL they just tested; the base is what we need
     return url.replace(/\/+$/, '').replace(/\/(health|poll|send)$/i, '');
+  }
+
+  /** The worker decides how long a poll may hang; keep it inside sane bounds. */
+  function clampHold(value) {
+    var ms = Number(value);
+    if (!Number.isFinite(ms) || ms <= 0) return null;
+    return Math.max(POLL_WAIT_MIN_MS, Math.min(POLL_WAIT_MAX_MS, Math.round(ms)));
   }
 
   function encode(value) {
@@ -286,6 +307,9 @@
 
     this.version = VERSION;
     this.url = normalizeWorkerUrl(workerUrl);
+    // anything the rest of the file reads out of opts has to survive here: a
+    // whitelist that quietly drops pollGuardMs and onLimited is a bug you only
+    // find when the thing they control does not work
     this.opts = {
       name: opts.name || null,
       clientId: opts.clientId || null,
@@ -293,11 +317,20 @@
       transport: opts.transport || 'auto',
       pollFallback: opts.pollFallback !== false,
       reconnect: opts.reconnect !== false,
-      debug: Boolean(opts.debug)
+      debug: Boolean(opts.debug),
+      pollGuardMs: opts.pollGuardMs || null,
+      presence: Boolean(opts.presence),
+      presenceMs: opts.presenceMs || null,
+      onLimited: typeof opts.onLimited === 'function' ? opts.onLimited : null,
+      onResumed: typeof opts.onResumed === 'function' ? opts.onResumed : null
     };
 
     this.clientId = this.opts.clientId || makeId('ws');
     this.name = this.opts.name || 'guest-' + this.clientId.slice(-4);
+    // how long this server lets a poll hang, and what it calls itself. Both
+    // arrive with /health, so a page never has to hardcode either.
+    this.holdMs = POLL_WAIT_MS;
+    this.serverName = null;
     this.defaultRoom = this.opts.room;
 
     this.socket = null;
@@ -313,6 +346,13 @@
     this._lastPollOk = 0;
     this._reconnects = 0;
     this._pollAbort = null;
+    this.limited = null;        // {kind, reason, message, retryAt, retryIn}
+    this._limitTimer = null;
+    this._limitEmitted = false;
+    this._wasLimited = false;
+    this._wantMembers = true;
+    this._lastTouch = 0;
+    this._probe = false;
     this.globals = {};
     this.members = [];
     this.rooms = Object.create(null);
@@ -377,6 +417,9 @@
         settled = true;
         clearTimeout(timer);
         self.emit('health', data);
+        var hold = clampHold(data && data.holdMs);
+        if (hold) self.holdMs = hold;
+        if (data && data.server) self.serverName = String(data.server);
 
         if (data && data.originAllowed === false) {
           self._failConnect(new Error(describeRefusal({
@@ -461,6 +504,11 @@
   };
 
   Client.prototype.close = function (code) {
+    if (this._limitTimer) {
+      clearTimeout(this._limitTimer);
+      this._limitTimer = null;
+    }
+    this.limited = null;
     this._closing = true;
     this._stopPing();
     this._stopPolling();
@@ -492,6 +540,7 @@
 
   Client.prototype._startPolling = function () {
     if (this.transport === 'poll') return;
+    this._wantMembers = true;
     this.transport = 'poll';
     this.emit('transport', 'poll');
     this._stopPolling();
@@ -528,7 +577,7 @@
 
     // if the response never arrives, kill the request so the loop can retry.
     // without this a half open connection freezes the client for good
-    var guardMs = this.opts.pollGuardMs || POLL_GUARD_MS;
+    var guardMs = this.opts.pollGuardMs || (this.holdMs + POLL_GUARD_MS);
     var guard = setTimeout(function () {
       if (settled) return;
       self._debug('poll held too long, retrying');
@@ -558,7 +607,24 @@
     ];
     if (this.currentRoom) params.push('room=' + encode(this.currentRoom));
     // the first call returns at once; afterwards the worker holds it open
-    params.push('wait=' + (this.connected ? POLL_WAIT_MS : 0));
+    var holdOpen = this.connected && !this._probe;
+    this._probe = false;
+    params.push('wait=' + (holdOpen ? this.holdMs : 0));
+
+    // the member list costs a read of the presence table, so ask for it when it
+    // matters (a fresh connection) instead of on every poll. the heartbeat is
+    // its own thing and is off unless the page asked for it: at a hundred
+    // players, a write every twenty seconds each is the whole budget.
+    var touchEvery = this.opts.presenceMs || PRESENCE_TOUCH_MS;
+    var touch = this.opts.presence && Date.now() - this._lastTouch > touchEvery;
+    if (touch) {
+      params.push('touch=1');
+      this._lastTouch = Date.now();
+    }
+    if (this._wantMembers || touch) {
+      params.push('members=1');
+      this._wantMembers = false;
+    }
 
     var init = { cache: 'no-store' };
     if (controller) init.signal = controller.signal;
@@ -573,6 +639,28 @@
       .then(function (result) {
         if (settled) return;   // the guard already gave up on this one
         var data = result.data;
+
+        // a limit is not a failure: it is a wait with a known end, and the page
+        // gets to draw whatever it likes around it
+        if (data && data.error === 'limited') {
+          self._onLimited(data);
+          settle(-1);
+          return;
+        }
+
+        if (data && data.ok === true && self._wasLimited) {
+          self._wasLimited = false;
+          self._limitEmitted = false;
+          self.limited = null;
+          api.lastLimit = null;
+          self._debug('limit lifted');
+          // a limit that happened before the page could listen also has to be
+          // able to lift before the page could listen, so this is a callback too
+          if (typeof self.opts.onResumed === 'function') {
+            try { self.opts.onResumed({}); } catch (err) { /* the page's problem */ }
+          }
+          self.emit('resumed', {});
+        }
 
         if (!data || data.ok !== true) {
           var refusal = new Error(describeRefusal(data, result.status));
@@ -599,6 +687,9 @@
         self._serverErrors = 0;
         self._lastPollOk = Date.now();
         if (data.you && data.you.clientId) self.clientId = data.you.clientId;
+        var holdFromPoll = clampHold(data.holdMs);
+        if (holdFromPoll) self.holdMs = holdFromPoll;
+        if (data.server) self.serverName = String(data.server);
 
         var events = data.events || [];
         events.forEach(function (event) {
@@ -671,6 +762,76 @@
       });
   };
 
+  /**
+   * The worker is at a limit: an allowance spent for the day, or a burst it
+   * refuses for now. Both arrive with a reason and a time to try again, so the
+   * page can write a full message of its own and the client can wait instead of
+   * hammering a door that is already closed.
+   */
+  Client.prototype._onLimited = function (data) {
+    var self = this;
+    var retryIn = typeof data.retryIn === 'number' && data.retryIn > 0 ? data.retryIn : 30;
+    var retryAt = typeof data.retryAt === 'number' && data.retryAt > 0
+      ? data.retryAt
+      : Date.now() + retryIn * 1000;
+
+    var info = {
+      kind: data.kind || 'quota',
+      reason: data.reason || null,
+      message: data.message || 'the worker is at its limit',
+      retryAt: retryAt,
+      retryIn: Math.max(1, Math.round((retryAt - Date.now()) / 1000)),
+      version: data.version || null
+    };
+
+    this.limited = info;
+    this._wasLimited = true;
+    this._stopPolling();
+
+    // the page may have handed in a handler before connecting, which is the only
+    // way it can hear about a limit that happens during the first poll
+    api.lastLimit = info;
+    if (typeof this.opts.onLimited === 'function') {
+      try { this.opts.onLimited(info); } catch (err) { /* the page's problem */ }
+    }
+
+    if (!this._limitEmitted) {
+      this._limitEmitted = true;
+      this._debug('limited: ' + info.message);
+      this.emit('limited', info);
+    }
+
+    // a connect that lands on a limit has to settle, or the page waits forever
+    if (!this.connected && this._connectReject) {
+      this._failConnect(new Error('the worker is at its limit: ' + info.message));
+    }
+
+    if (this._limitTimer) clearTimeout(this._limitTimer);
+    var waitMs = Math.min(Math.max(info.retryIn * 1000, 2000), LIMIT_MAX_WAIT_MS);
+    this._limitTimer = setTimeout(function () {
+      self._limitTimer = null;
+      self.clearLimit();
+    }, waitMs);
+
+    return info;
+  };
+
+  /** Stop waiting and try again now. Also the button a page can offer. */
+  Client.prototype.clearLimit = function () {
+    if (this._limitTimer) {
+      clearTimeout(this._limitTimer);
+      this._limitTimer = null;
+    }
+    var wasLimited = Boolean(this.limited);
+    this.limited = null;
+    this._limitEmitted = false;
+    this._probe = true;
+    if (this._closing) return wasLimited;
+    this._stopPolling();
+    this._pollLoop();
+    return wasLimited;
+  };
+
   Client.prototype._post = function (message) {
     var self = this;
     var body = {
@@ -695,6 +856,13 @@
       })
       .then(function (data) {
         if (!data) return;
+        if (data.error === 'limited') {
+          self._onLimited(data);
+          self.emit('send:failed', {
+            t: message.t, room: message.room || null, text: message.text || null, limited: true
+          });
+          return;
+        }
         if (data.joined) {
           var acked = self._ensureRoom(data.joined);
           acked.joined = true;
@@ -1091,49 +1259,179 @@
     version: VERSION,
     Client: Client,
     Room: Room,
+
+    /**
+     * The default server: the first worker you connected. Every module level
+     * function uses it unless you pass a different one.
+     */
     client: null,
+    lastLimit: null,
+    servers_: [],
+    _turn: 0,
 
+    /**
+     * Connect to a worker. What comes back is that server's handle: its own
+     * rooms, its own globals, its own poll loop. Connect as many as you like.
+     *
+     *   var home = await wirestring.connectWorker('https://a.workers.dev');
+     *   var alt  = await wirestring.connectWorker('https://b.workers.dev');
+     *   alt.global.setGlobal('round', 2);
+     *
+     * Connecting the same worker twice replaces the first connection rather than
+     * running two poll loops that both deliver every message.
+     */
     connectWorker: function (workerUrl, options) {
-      // One client per page. Connecting again (the Reconnect button, a retry
-      // after a bad URL) used to leave the old client polling forever, and two
-      // live clients both deliver every message, which looks like duplicates.
-      if (api.client) {
-        try { api.client.close(); } catch (err) { /* already gone */ }
-        api.client = null;
+      var url = normalizeWorkerUrl(workerUrl);
+      var previous = api.server(url);
+      if (previous) forget(previous);
+
+      var client = new Client(url, options);
+      client.url = url;
+      client.label = (options && options.label) || url.replace(/^https?:\/\//, '');
+      api.servers_.push(client);
+      if (!api.client) api.client = client;
+      // a server that never came up must not sit in the list pretending to be
+      // usable: pickServer would hand out a dead worker for the next game
+      return client.connect().catch(function (err) {
+        forget(client);
+        throw err;
+      });
+    },
+
+    /**
+     * Connect several workers at once. Failures are reported, not thrown, so one
+     * account that is out of allowance cannot stop the others from coming up.
+     *
+     *   var pool = await wirestring.connectServers([a, b, c]);
+     *   pool.servers   // the ones that answered
+     *   pool.failed    // [{ url, message }]
+     */
+    connectServers: function (workerUrls, options) {
+      var urls = workerUrls || [];
+      return Promise.all(urls.map(function (url) {
+        return api.connectWorker(url, options).then(function (server) {
+          return { ok: true, server: server };
+        }, function (err) {
+          return { ok: false, url: url, message: String((err && err.message) || err) };
+        });
+      })).then(function (results) {
+        var servers = [];
+        var failed = [];
+        results.forEach(function (result) {
+          if (result.ok) servers.push(result.server);
+          else failed.push({ url: result.url, message: result.message });
+        });
+        return { servers: servers, failed: failed };
+      });
+    },
+
+    /**
+     * A server by handle, by label, by the name the worker calls itself, or by
+     * URL. No argument gives the default server (the first one that connected).
+     */
+    server: function (ref) {
+      if (ref && typeof ref === 'object' && typeof ref.close === 'function') return ref;
+      if (ref === undefined || ref === null || ref === '') return api.client;
+
+      var text = String(ref).trim();
+      var i;
+      // a label is whatever the page called it, so try that before assuming URL
+      for (i = 0; i < api.servers_.length; i += 1) {
+        var candidate = api.servers_[i];
+        if (candidate.label && candidate.label.toLowerCase() === text.toLowerCase()) return candidate;
+        if (candidate.serverName && candidate.serverName.toLowerCase() === text.toLowerCase()) return candidate;
       }
-      var client = new Client(workerUrl, options);
-      api.client = client;
-      return client.connect();
+
+      var url;
+      try {
+        url = normalizeWorkerUrl(text);
+      } catch (err) {
+        return null;
+      }
+      for (i = 0; i < api.servers_.length; i += 1) {
+        if (api.servers_[i].url === url) return api.servers_[i];
+      }
+      return null;
     },
 
-    on: function (event, fn) {
-      requireClient().on(event, fn);
+    /** Every server you connected, in the order you connected them. */
+    servers: function () {
+      return api.servers_.slice();
+    },
+
+    /**
+     * The servers that are up and not currently at a limit. This is the list a
+     * page should offer for a new game.
+     */
+    healthy: function (list) {
+      var pool = api.servers_;
+      if (list && list.length) {
+        pool = [];
+        list.forEach(function (ref) {
+          var found = api.server(ref);
+          if (found) pool.push(found);
+        });
+      }
+      return pool.filter(function (server) {
+        return server.connected && !server.limited;
+      });
+    },
+
+    /**
+     * Pick a server to put a new game on: round robin over the ones that are not
+     * currently at a limit. Returns null when they all are.
+     *
+     *   var host = wirestring.pickServer();
+     *   host.global.newGlobal('game:1', table);
+     */
+    pickServer: function (list) {
+      var pool = [];
+      if (list && list.length) {
+        list.forEach(function (ref) {
+          var found = api.server(ref);
+          if (found) pool.push(found);
+        });
+      } else {
+        pool = api.servers_.slice();
+      }
+      // connected and not limited: a server still dialling in is not a home for
+      // somebody's game, and one at its daily wall will refuse the first move
+      var usable = pool.filter(function (server) {
+        return server.connected && !server.limited;
+      });
+      if (!usable.length) return null;
+      api._turn = (api._turn + 1) % usable.length;
+      return usable[api._turn];
+    },
+
+    on: function (event, fn, server) {
+      resolveClient(server).on(event, fn);
       return api;
     },
 
-    off: function (event, fn) {
-      requireClient().off(event, fn);
+    off: function (event, fn, server) {
+      resolveClient(server).off(event, fn);
       return api;
     },
 
-    newRoom: function (name) {
-      return requireClient().newRoom(name);
+    newRoom: function (name, server) {
+      return resolveClient(server).newRoom(name);
     },
 
-    connectRoom: function (name) {
-      return requireClient().connectRoom(name);
+    connectRoom: function (name, server) {
+      return resolveClient(server).connectRoom(name);
     },
 
-    leaveRoom: function (name) {
-      return requireClient().leaveRoom(name);
+    leaveRoom: function (name, server) {
+      return resolveClient(server).leaveRoom(name);
     },
 
-    room: function (name) {
-      return requireClient().room(name);
+    room: function (name, server) {
+      return resolveClient(server).room(name);
     },
 
-    rooms: function () {
-      var client = requireClient();
+    rooms: function (server) {
+      var client = resolveClient(server);
       var out = [];
       for (var key in client.rooms) {
         if (Object.prototype.hasOwnProperty.call(client.rooms, key)) out.push(client.rooms[key]);
@@ -1141,49 +1439,55 @@
       return out;
     },
 
-    send: function (text, roomName) {
-      var client = requireClient();
+    send: function (text, roomName, server) {
+      var client = resolveClient(server);
       return client.sendTo(roomName || client.currentRoom || 'lobby', text);
     },
 
+    /**
+     * True globals, per server. The last argument is which server to talk to, so
+     * two accounts can hold two different worlds at the same time.
+     */
     global: {
-      newGlobal: function (name, value) {
-        return requireClient().global.newGlobal(name, value);
+      newGlobal: function (name, value, server) {
+        return resolveClient(server).global.newGlobal(name, value);
       },
-      getGlobal: function (name) {
-        return requireClient().global.getGlobal(name);
+      getGlobal: function (name, server) {
+        return resolveClient(server).global.getGlobal(name);
       },
-      setGlobal: function (name, value) {
-        return requireClient().global.setGlobal(name, value);
+      setGlobal: function (name, value, server) {
+        return resolveClient(server).global.setGlobal(name, value);
       },
-      deleteGlobal: function (name) {
-        return requireClient().global.deleteGlobal(name);
+      deleteGlobal: function (name, server) {
+        return resolveClient(server).global.deleteGlobal(name);
       },
-      has: function (name) {
-        return requireClient().global.has(name);
+      has: function (name, server) {
+        return resolveClient(server).global.has(name);
       },
-      all: function () {
-        return requireClient().global.all();
+      all: function (server) {
+        return resolveClient(server).global.all();
       },
-      onChange: function (name, fn) {
-        return requireClient().global.onChange(name, fn);
+      onChange: function (name, fn, server) {
+        return resolveClient(server).global.onChange(name, fn);
       },
-      refresh: function () {
-        return requireClient().global.refresh();
+      refresh: function (server) {
+        return resolveClient(server).global.refresh();
       }
     },
 
     /** Legacy alias kept so older snippets keep working. */
-    createGlobalVariable: function (name, value) {
-      return api.global.newGlobal(name, value);
+    createGlobalVariable: function (name, value, server) {
+      return api.global.newGlobal(name, value, server);
     },
 
-    isConnected: function () {
-      return Boolean(api.client && api.client.connected);
+    isConnected: function (server) {
+      var client = api.server(server);
+      return Boolean(client && client.connected);
     },
 
-    transport: function () {
-      return api.client ? api.client.transport : null;
+    transport: function (server) {
+      var client = api.server(server);
+      return client ? client.transport : null;
     },
 
     /**
@@ -1191,11 +1495,12 @@
      * running a stale copy". Check version first: if it is not what you put in
      * the repo, the browser is serving a cached file.
      */
-    diagnostics: function () {
-      var c = api.client;
-      if (!c) return { version: VERSION, connected: false, transport: null };
+    diagnostics: function (server) {
+      var c = api.server(server);
+      if (!c) return { version: VERSION, connected: false, transport: null, servers: [] };
       return {
         version: VERSION,
+        url: c.url,
         connected: c.connected,
         transport: c.transport,
         wsAllowed: c._wsAllowed,
@@ -1203,24 +1508,51 @@
         name: c.name,
         room: c.currentRoom || null,
         seq: c.seq,
+        limited: c.limited ? c.limited.kind : null,
         reconnects: c._reconnects,
-        msSinceLastPoll: c._lastPollOk ? Date.now() - c._lastPollOk : null
+        msSinceLastPoll: c._lastPollOk ? Date.now() - c._lastPollOk : null,
+        serverName: c.serverName || null,
+        label: c.label || null,
+        holdMs: c.holdMs,
+        servers: api.servers_.map(function (s) {
+          return {
+            url: s.url,
+            label: s.label || null,
+            serverName: s.serverName || null,
+            connected: s.connected,
+            limited: s.limited ? s.limited.kind : null
+          };
+        })
       };
     },
 
-    disconnect: function () {
-      if (api.client) api.client.close();
+    /** Close one server, or all of them when given nothing. */
+    disconnect: function (server) {
+      if (server) {
+        var one = api.server(server);
+        if (one) forget(one);
+        return;
+      }
+      api.servers_.slice().forEach(forget);
       api.client = null;
     }
   };
 
-  function requireClient() {
-    if (!api.client) {
-      throw new Error(
-        'wirestring: call wirestring.connectWorker("https://your-worker.workers.dev") first'
-      );
-    }
-    return api.client;
+  /** Drop a server: stop its polling and take it out of the list. */
+  function forget(client) {
+    try { client.close(); } catch (err) { /* already gone */ }
+    var at = api.servers_.indexOf(client);
+    if (at !== -1) api.servers_.splice(at, 1);
+    if (api.client === client) api.client = api.servers_[0] || null;
+  }
+
+  function resolveClient(ref) {
+    var client = api.server(ref);
+    if (client) return client;
+    if (ref) throw new Error('wirestring: no server for "' + String(ref) + '"');
+    throw new Error(
+      'wirestring: call wirestring.connectWorker("https://your-worker.workers.dev") first'
+    );
   }
 
   root.Wirestring = api;

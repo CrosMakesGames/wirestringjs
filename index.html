@@ -146,6 +146,48 @@
     color: var(--muted);
     font-size: 12px;
   }
+  .limited {
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(6, 9, 13, .86);
+    backdrop-filter: blur(3px);
+  }
+  .limited[hidden] { display: none; }
+  .limited .card {
+    max-width: 420px;
+    width: 100%;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 24px;
+    text-align: left;
+  }
+  .limited h2 {
+    margin: 0 0 8px;
+    font-size: 17px;
+    font-weight: 650;
+  }
+  .limited p {
+    margin: 0 0 8px;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .limited p.when { color: var(--text); font-variant-numeric: tabular-nums; }
+  .limited button {
+    margin-top: 8px;
+    padding: 9px 16px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: var(--accent);
+    color: #04121c;
+    font-weight: 650;
+    cursor: pointer;
+  }
   .err {
     color: #fca5a5;
     font-size: 13px;
@@ -179,7 +221,17 @@
   <div id="error" class="err"></div>
 </main>
 
-<script src="https://cdn.jsdelivr.net/gh/crosmakesgames/wirestringjs@main/wirestring.js?v=0.4.2"></script>
+<!-- the dev's own full message for a rate limited worker -->
+<div id="limited" class="limited" hidden>
+  <div class="card">
+    <h2>Out of allowance for today</h2>
+    <p id="limitedWhy">The server carrying this chat has spent its free daily allowance.</p>
+    <p id="limitedWhen" class="when"></p>
+    <button id="limitedRetry" type="button">Try again now</button>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/gh/crosmakesgames/wirestringjs@main/wirestring.js?v=0.5.0"></script>
 <script>
   if (!window.Wirestring) {
     document.write('<script src="wirestring.js"><\/script>');
@@ -230,11 +282,51 @@
     errorEl.textContent = message || '';
   }
 
+  var limitedNow = false;
+  var activeClient = null;
+
+  function whenItResets(info) {
+    if (!info || !info.retryAt) return 'Try again in a moment.';
+    var mins = Math.max(1, Math.round((info.retryAt - Date.now()) / 60000));
+    var clock = new Date(info.retryAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return 'It resets at ' + clock + ', about ' + mins + (mins === 1 ? ' minute' : ' minutes') + ' from now.';
+  }
+
+  // the whole point of the addon: the page decides what a limit looks like
+  function showLimited(info) {
+    limitedNow = true;
+    $('limitedWhy').textContent = info && info.kind === 'quota'
+      ? 'This chat has used up its free daily database allowance.'
+      : 'The server is asking for a short break before it takes more traffic.';
+    $('limitedWhen').textContent = whenItResets(info);
+    $('limited').hidden = false;
+    setStatus('off', 'waiting');
+  }
+
+  function hideLimited() {
+    limitedNow = false;
+    $('limited').hidden = true;
+  }
+
+  $('limitedRetry').addEventListener('click', function () {
+    $('limitedWhen').textContent = 'trying again...';
+    if (activeClient && typeof activeClient.clearLimit === 'function') activeClient.clearLimit();
+    connect();
+  });
+
   function clearLog() {
     logEl.innerHTML = '';
   }
 
+  // a reconnect replays history, and a message that was already drawn must not
+  // be drawn twice: the seq the worker gave it is the only identity that matters
+  var chatSeen = Object.create(null);
+
   function append(evt) {
+    if (evt && evt.seq !== undefined && evt.seq !== null) {
+      if (chatSeen[evt.seq]) return;
+      chatSeen[evt.seq] = true;
+    }
     var mine = evt.from === me;
     var row = document.createElement('div');
     row.className = 'msg' + (mine ? ' mine' : '');
@@ -277,7 +369,14 @@
     $('connectBtn').disabled = true;
 
     try {
-      var client = await window.wirestring.connectWorker(url, { name: NAME });
+      // onLimited is wired before the first poll, so a worker that is already
+      // over its allowance still gets the page's own message
+      var client = await window.wirestring.connectWorker(url, {
+        name: NAME,
+        onLimited: showLimited,
+        onResumed: function () { hideLimited(); connect(); }
+      });
+      activeClient = client;
       me = client.clientId;
       write('wirestring.worker', url);
 
@@ -293,7 +392,15 @@
       client.on('disconnect', function () { setStatus('off', 'reconnecting...'); });
       client.on('reconnecting', function () { setStatus('wait', 'reconnecting...'); });
       client.on('connect', function () { setStatus('on', 'online as ' + NAME); });
+      client.on('limited', showLimited);
+      // a resumed client has no room object on this page yet, so start the
+      // whole connection again rather than half of it
+      client.on('resumed', function () {
+        hideLimited();
+        connect();
+      });
 
+      hideLimited();
       clearLog();
       (room.history || []).forEach(append);
       system('connected to #' + ROOM + ' as ' + NAME);
@@ -305,7 +412,8 @@
       $('connectBtn').textContent = 'Reconnect';
     } catch (err) {
       setStatus('off', 'not connected');
-      showError(String((err && err.message) || err));
+      // a limit already has its own full message on screen
+      if (!limitedNow) showError(String((err && err.message) || err));
     } finally {
       $('connectBtn').disabled = false;
     }
