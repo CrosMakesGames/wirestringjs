@@ -24,8 +24,8 @@ Everything below is the Cloudflare dashboard. No CLI, no account setup.
    Name it anything, for example `wirestring`.
 3. **Bind it.** Back in the Worker: Settings, Bindings, Add, D1 database.
    Variable name `WIRESTRING_DB`, database the one from step 2.
-4. **Allow your page.** Settings, Variables and Secrets, Add.
-   Key: `ALLOWED_ORIGINS` Value: `https://your-site.github.io`
+4. **Allow your page.** Settings, Variables and Secrets, Add, Text.
+   `ALLOWED_ORIGINS = https://your-site.github.io`
    Use `*` while experimenting, then lock it down.
 5. **Paste the worker.** Edit code, select everything, paste all of `worker.js`,
    Deploy.
@@ -313,6 +313,10 @@ Assumptions, all of them adjustable:
 - Both players stay connected for the whole game and nothing else runs on the
   account.
 - Game lengths: chess 30 min, checkers 15 min, 8-ball 8 min, tic-tac-toe 2 min.
+
+Reads never bind: a move reads about two rows, and a fresh connection reads at
+most a hundred. That limit exists to catch a query that scans a table, which is
+why the worker checks its schema with one row instead of seven statements.
 
 | Game | Moves per game | Requests per game | Rows written per game | Games/day by requests | Games/day by writes | Plan for (70% of the limit) |
 | --- | --- | --- | --- | --- | --- | --- |

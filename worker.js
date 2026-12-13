@@ -1,5 +1,5 @@
 /**
- * Wirestring.js: worker (v0.4.0)
+ * Wirestring.js: worker (v0.4.1)
  * ==============================
  *
  * No Durable Objects. One D1 database. Paste this file, bind the database,
@@ -68,7 +68,7 @@
  *   three requests per player per minute. See README for the estimate table.
  */
 
-const VERSION = '0.4.0';
+const VERSION = '0.4.1';
 const SCHEMA_VERSION = 2;
 
 const MAX_TEXT = 4000;
@@ -273,6 +273,20 @@ let presenceTick = 0;
  */
 async function ensureSchema(db) {
   if (readyDbs.has(db)) return;
+
+  // One row read answers "is the schema already here?". The DDL below makes
+  // SQLite read the schema table, and a cold isolate would pay that on every
+  // request, which is most of what a six message session was spending.
+  try {
+    const marker = await db.prepare("SELECT value FROM ws_meta WHERE key = 'schema'").first();
+    if (marker && Number(marker.value) >= SCHEMA_VERSION) {
+      readyDbs.add(db);
+      return;
+    }
+  } catch (err) {
+    /* no ws_meta yet: a brand new database, so create it below */
+  }
+
   await db.batch([
     db.prepare('CREATE TABLE IF NOT EXISTS ws_meta (' +
       'key TEXT PRIMARY KEY, ' +
@@ -342,8 +356,8 @@ async function migrateLegacy(db) {
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ws_events'")
       .first();
     if (events && events.sql && /AUTOINCREMENT/i.test(events.sql)) {
-      const count = await db.prepare('SELECT COUNT(*) AS n FROM ws_events').first();
-      const rows = (count && count.n) || 0;
+      const head = await db.prepare('SELECT seq FROM ws_events ORDER BY seq DESC LIMIT 1').first();
+      const rows = (head && head.seq) || 0;
       if (rows > 5000) {
         await db.batch([
           db.prepare('DROP TABLE ws_events'),
@@ -433,12 +447,22 @@ async function readEvents(db, since, room, limit) {
  */
 async function readTailEvents(db, room, limit) {
   const cap = limit || EVENT_TAIL;
-  const sql = room
-    ? 'SELECT seq, type, room, data, at FROM ws_events WHERE room = ? OR room IS NULL ORDER BY seq DESC LIMIT ' + cap
-    : 'SELECT seq, type, room, data, at FROM ws_events ORDER BY seq DESC LIMIT ' + cap;
-  const statement = room ? db.prepare(sql).bind(room) : db.prepare(sql);
-  const result = await statement.all();
-  return (result.results || []).map(hydrateEvent).reverse();
+  const columns = 'SELECT seq, type, room, data, at FROM ws_events ';
+  if (!room) {
+    const result = await db.prepare(columns + 'ORDER BY seq DESC LIMIT ' + cap).all();
+    return (result.results || []).map(hydrateEvent).reverse();
+  }
+
+  // Two bounded index seeks instead of one OR over the whole room. The OR plan
+  // reads every event the room ever had and sorts them, just to show the last
+  // few lines, which is a scan that grows with the log.
+  const results = await db.batch([
+    db.prepare(columns + 'WHERE room = ? ORDER BY seq DESC LIMIT ' + cap).bind(room),
+    db.prepare(columns + 'WHERE room IS NULL ORDER BY seq DESC LIMIT ' + cap)
+  ]);
+  const merged = (results[0].results || []).concat(results[1].results || []);
+  merged.sort(function (a, b) { return a.seq - b.seq; });
+  return merged.slice(-cap).map(hydrateEvent);
 }
 
 /**
@@ -618,8 +642,9 @@ async function handlePoll(db, url, cors, config) {
   let dropped = false;
 
   if (since <= 0) {
-    // no cursor: recent tail, and stand at the head of the log
-    events = events.length ? events : await readTailEvents(db, room, EVENT_TAIL);
+    // no cursor: the tail read above is the answer, and the head of the log is
+    // where this client now stands. Reading the tail twice cost a full seed
+    // again for every empty room.
     seq = await latestSeq(db);
   } else {
     // where this response actually got to, NOT where the world got to: the
@@ -638,9 +663,10 @@ async function handlePoll(db, url, cors, config) {
   // the client rebuilds globals from the global events it receives, and keeps
   // its own room and member state, so sending them every poll was pure cost.
   const seed = since <= 0 || dropped;
-  const needsGlobals = seed || events.some(function (event) {
-    return event.type === 'global' || event.type === 'global:delete';
-  });
+  // the full set is only needed to start a client. After that every event
+  // carries its own value, so reading all N globals on every move would make a
+  // turn cost more the more games the server holds.
+  const needsGlobals = seed;
 
   const body = {
     ok: true,

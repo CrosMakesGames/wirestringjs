@@ -1,5 +1,5 @@
 /**
- * Wirestring.js v0.6.0
+ * Wirestring.js v0.6.1
  * ====================
  * Realtime rooms + "true global variables" for static pages, on as many
  * Cloudflare Workers ("servers") as you can deploy.
@@ -30,7 +30,7 @@
 (function (root) {
   'use strict';
 
-  var VERSION = '0.6.0';
+  var VERSION = '0.6.1';
   var PING_MS = 25000;
   // every check the worker makes while holding is a row read against the
   // database's daily allowance, so hold as long as the worker allows: a quiet
