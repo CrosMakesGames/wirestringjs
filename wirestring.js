@@ -1,9 +1,9 @@
 /**
- * Wirestring.js v0.1.0 (phase 1)
+ * Wirestring.js v0.3.0 (phase 1)
  * ==============================
  * Realtime rooms + "true global variables" for static pages.
  *
- *   <script src="https://cdn.jsdelivr.net/gh/USER/REPO@main/wirestring.js"></script>
+ *   <script src="https://cdn.jsdelivr.net/gh/crosmakesgames/wirestringjs@main/wirestring.js"></script>
  *
  *   await wirestring.connectWorker('https://your-worker.workers.dev', { name: 'crosby' });
  *   const room = await wirestring.connectRoom('lobby');
@@ -21,7 +21,7 @@
 (function (root) {
   'use strict';
 
-  var VERSION = '0.2.0';
+  var VERSION = '0.3.0';
   var PING_MS = 25000;
   var POLL_WAIT_MS = 10000;   // how long /poll may hold open waiting for news
   var POLL_GAP_MS = 250;      // pause between two polls
@@ -113,7 +113,8 @@
       );
     }
     if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
-    return url.replace(/\/+$/, '');
+    // people paste the /health URL they just tested; the base is what we need
+    return url.replace(/\/+$/, '').replace(/\/(health|poll|send)$/i, '');
   }
 
   function encode(value) {
@@ -123,14 +124,20 @@
   /** Turn a worker refusal into something a person can act on. */
   function describeRefusal(data, status) {
     if (data && data.error === 'origin_not_allowed') {
-      return 'wirestring: this worker does not allow ' + (data.origin || 'this page') +
+      var message = 'wirestring: this worker does not allow ' + (data.origin || 'this page') +
         '. Add that origin to ALLOWED_ORIGINS in the worker settings.';
+      if (data.origin === 'null') {
+        message += ' A page opened with file:// or from a sandboxed frame sends "null",' +
+          ' so add the word null to the list to allow it.';
+      }
+      return message;
     }
     if (data && data.error === 'missing_origin') {
-      return 'wirestring: the worker is locked to specific origins and this request arrived without one.';
+      return 'wirestring: the worker is locked to specific origins and this request arrived without one.' +
+        ' Add "null" to ALLOWED_ORIGINS if you are testing from a file.';
     }
-    if (data && data.error === 'missing_durable_object_binding') {
-      return 'wirestring: the worker is missing its WIRESTRING_HUB Durable Object binding.';
+    if (data && data.error === 'missing_database_binding') {
+      return 'wirestring: the worker is missing its WIRESTRING_DB database binding.';
     }
     if (data && data.error) {
       return 'wirestring: worker refused the request (' + data.error + ')';
@@ -349,6 +356,16 @@
         settled = true;
         clearTimeout(timer);
         self.emit('health', data);
+
+        if (data && data.originAllowed === false) {
+          self._failConnect(new Error(describeRefusal({
+            error: 'origin_not_allowed',
+            origin: data.originSeen,
+            allowedOrigins: data.allowedOrigins
+          }, 403)));
+          return;
+        }
+
         var transports = (data && data.transports) || ['ws'];
         if (transports.indexOf('ws') !== -1) self._openWebSocket();
         else self._startPolling();
