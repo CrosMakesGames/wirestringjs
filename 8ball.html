@@ -174,6 +174,7 @@
   <header>
     <h1>8-Ball <span>·</span> Wirestring</h1>
     <span class="sub" id="tableName">table</span>
+    <span class="sub" id="ver"></span>
     <span class="pill" id="status">connecting</span>
   </header>
 
@@ -212,7 +213,7 @@
   </main>
 </div>
 
-<script src="https://cdn.jsdelivr.net/gh/crosmakesgames/wirestringjs@main/wirestring.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/crosmakesgames/wirestringjs@main/wirestring.js?v=0.4.0"></script>
 <script>
   if (!window.Wirestring) {
     document.write('<script src="wirestring.js"><\/script>');
@@ -608,6 +609,10 @@
   var hoverCue = null;
   var lastVerifiedN = 0;
   var seatTimer = null;
+  // a client that has not heard the room yet must not judge who is present,
+  // or the first thing it does is steal somebody's seat
+  var presenceReady = false;
+  var bootedAt = Date.now();
 
   var view = { scale: 1, ox: 0, oy: 0, dpr: 1 };
 
@@ -620,6 +625,10 @@
 
   var NAME = params.get('name') || read('ws8.name') || ('guest-' + Math.random().toString(36).slice(2, 6));
   write('ws8.name', NAME);
+
+  // sessionStorage, not local: a reload keeps your seat, but a second tab is a
+  // second player rather than the same one twice
+  var SAVED_ID = read('ws8.clientId') || null;
 
   function mySeat() { return state ? state.players.indexOf(me) : -1; }
   function myTurn() {
@@ -690,7 +699,7 @@
     if (evt.name === K_STATE) {
       var v = evt.value;
       if (!v || typeof v.n !== 'number') return;
-      if (evt.from === me) return;
+      var ownEcho = evt.from === me;
 
       if (!state) {
         state = normalizeState(v);
@@ -702,21 +711,25 @@
       // a shot I never saw, a re-rack, or a table that disagrees with mine
       if (v.n > state.n) {
         adopt(v);
-        toast('caught up to the table');
+        if (!ownEcho) toast('caught up to the table');
       } else if (v.n < state.n) {
         adopt(v);
-        toast('new rack');
+        if (!ownEcho) toast('new rack');
       } else if (v.hash !== wsHash(state)) {
         adopt(v);
-        toast('positions corrected');
+        if (!ownEcho) toast('positions corrected');
       } else {
-        // same table. seats are not part of the hash, so a player who joined
-        // after my last write only shows up here
-        if (v.players.length > state.players.length) {
-          state.players = v.players.slice(0, 2);
+        // Same table. Seats are deliberately not part of the hash, so a seat
+        // change only shows up here. Take theirs whenever it differs, own echo
+        // included: if two people sit down at the same instant both write
+        // "one player", and the only way out is for everyone to agree on the
+        // highest numbered write rather than keep insisting on their own.
+        var theirs = v.players || [];
+        if (theirs.length && JSON.stringify(theirs) !== JSON.stringify(state.players)) {
+          state.players = theirs.slice(0, 2);
           render();
         }
-        if (v.n > 0 && v.n !== lastVerifiedN) {
+        if (!ownEcho && v.n > 0 && v.n !== lastVerifiedN) {
           lastVerifiedN = v.n;
           toast('shot verified');
         }
@@ -765,19 +778,54 @@
     return true;
   }
 
+  function liveIds() {
+    var out = {};
+    var members = (room && room.members) || [];
+    for (var i = 0; i < members.length; i++) out[members[i].clientId] = true;
+    return out;
+  }
+
+  /**
+   * Sit down. An empty seat is free; a seat whose owner has stopped polling is
+   * free too, otherwise a reload would leave a ghost holding it and the table
+   * would sit there waiting on a player who no longer exists.
+   */
   function ensureSeat() {
     if (seatTimer || !state || !me) return;
     if (state.players.indexOf(me) !== -1) return;
-    if (state.players.length >= 2) return;
+    if (state.players.length >= 2 && !hasStaleSeat()) return;
 
     seatTimer = setTimeout(function () {
       seatTimer = null;
-      if (!state || state.players.indexOf(me) !== -1 || state.players.length >= 2) return;
+      if (!state || state.players.indexOf(me) !== -1) return;
+
       var next = clone(state);
-      next.players = state.players.concat([me]);
+      var live = liveIds();
+      var seat = -1;
+
+      if (next.players.length < 2) {
+        seat = next.players.length;
+      } else {
+        for (var i = 0; i < 2; i++) {
+          if (!live[next.players[i]]) { seat = i; break; }
+        }
+      }
+      if (seat === -1) return;
+
+      next.players[seat] = me;
       writeState(next);
-      toast('you are player ' + next.players.length);
+      toast('you are player ' + (seat + 1));
     }, 150 + Math.random() * 250);
+  }
+
+  function hasStaleSeat() {
+    if (!state || !presenceReady) return false;
+    if (Date.now() - bootedAt < 4000) return false;
+    var live = liveIds();
+    for (var i = 0; i < state.players.length; i++) {
+      if (state.players[i] && !live[state.players[i]]) return true;
+    }
+    return false;
   }
 
   /* -------------------------------- render ------------------------------- */
@@ -1271,17 +1319,26 @@
 
   async function boot() {
     $('tableName').textContent = '#' + TABLE_ID;
+    if (window.wirestring && window.wirestring.version) {
+      $('ver').textContent = 'v' + window.wirestring.version;
+    }
     setStatus('wait', 'connecting');
 
     try {
-      client = await wirestring.connectWorker(WORKER_URL, { name: NAME });
+      client = await wirestring.connectWorker(WORKER_URL, { name: NAME, clientId: SAVED_ID || undefined });
       me = client.clientId;
+      write('ws8.clientId', me);
 
       room = await wirestring.connectRoom(ROOM);
       room.on('message', appendChat);
+      room.on('presence', function (members) {
+        if (members && members.length) presenceReady = true;
+        ensureSeat();
+      });
       (room.history || []).forEach(appendChat);
 
       client.on('global', onGlobal);
+      client.on('gap', function () { toast('missed a moment there, caught up now'); });
       client.on('disconnect', function () { setStatus('off', 'offline'); });
       client.on('reconnecting', function () { setStatus('wait', 'reconnecting'); });
       client.on('connect', function () { setStatus('on', 'online'); });

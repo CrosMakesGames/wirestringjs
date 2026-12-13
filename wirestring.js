@@ -21,10 +21,13 @@
 (function (root) {
   'use strict';
 
-  var VERSION = '0.3.0';
+  var VERSION = '0.4.0';
   var PING_MS = 25000;
   var POLL_WAIT_MS = 10000;   // how long /poll may hold open waiting for news
   var POLL_GAP_MS = 250;      // pause between two polls
+  // a held request that dies without an error would otherwise freeze the loop
+  // forever, which looks exactly like the page breaking
+  var POLL_GUARD_MS = POLL_WAIT_MS + 4000;
   var REQUEST_TIMEOUT_MS = 8000;
 
   /* ------------------------------------------------------------------ *
@@ -291,6 +294,14 @@
     this.connected = false;
     this.currentRoom = this.defaultRoom;
     this.seq = 0;
+    // only ever true if the worker's /health says it speaks websockets. A
+    // worker without a Durable Object never does, and a doomed attempt costs a
+    // round trip plus a console error
+    this._wsAllowed = false;
+    this._fresh = true;
+    this._lastPollOk = 0;
+    this._reconnects = 0;
+    this._pollAbort = null;
     this.globals = {};
     this.members = [];
     this.rooms = Object.create(null);
@@ -366,9 +377,13 @@
           return;
         }
 
-        var transports = (data && data.transports) || ['ws'];
-        if (transports.indexOf('ws') !== -1) self._openWebSocket();
-        else self._startPolling();
+        var transports = (data && data.transports) || [];
+        if (transports.indexOf('ws') !== -1) {
+          self._wsAllowed = true;
+          self._openWebSocket();
+        } else {
+          self._startPolling();
+        }
       })
       .catch(function () {
         if (settled) return;
@@ -484,7 +499,7 @@
     var self = this;
     if (this._closing) return;
     this._pollOnce(function (delay) {
-      if (self._closing) return;
+      if (self._closing || delay < 0) return;
       self._pollTimer = setTimeout(function () { self._pollLoop(); }, delay);
     });
   };
@@ -492,6 +507,39 @@
   Client.prototype._pollOnce = function (done) {
     var self = this;
     var finish = typeof done === 'function' ? done : function () {};
+    var settled = false;
+
+    var controller = null;
+    try {
+      if (typeof AbortController !== 'undefined') controller = new AbortController();
+    } catch (err) {
+      controller = null;
+    }
+
+    // if the response never arrives, kill the request so the loop can retry.
+    // without this a half open connection freezes the client for good
+    var guardMs = this.opts.pollGuardMs || POLL_GUARD_MS;
+    var guard = setTimeout(function () {
+      if (settled) return;
+      self._debug('poll held too long, retrying');
+      // cancel it to free the connection, but do not wait for the cancel to
+      // take effect: a request that never settles would otherwise stall the
+      // loop for as long as the tab stays open
+      try {
+        if (controller) controller.abort();
+      } catch (err) {
+        /* ignore */
+      }
+      settle(POLL_GAP_MS);
+    }, guardMs);
+
+    var settle = function (delay) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(guard);
+      if (self._pollAbort === controller) self._pollAbort = null;
+      finish(delay);
+    };
 
     var params = [
       'since=' + this.seq,
@@ -502,7 +550,10 @@
     // the first call returns at once; afterwards the worker holds it open
     params.push('wait=' + (this.connected ? POLL_WAIT_MS : 0));
 
-    fetch(this._httpUrl('/poll') + '?' + params.join('&'), { cache: 'no-store' })
+    var init = { cache: 'no-store' };
+    if (controller) init.signal = controller.signal;
+
+    fetch(this._httpUrl('/poll') + '?' + params.join('&'), init)
       .then(function (response) {
         var status = response.status;
         return response.json()
@@ -510,26 +561,45 @@
           .then(function (data) { return { status: status, data: data }; });
       })
       .then(function (result) {
+        if (settled) return;   // the guard already gave up on this one
         var data = result.data;
 
         if (!data || data.ok !== true) {
           var refusal = new Error(describeRefusal(data, result.status));
           if (result.status >= 400 && result.status < 500) {
             // a 4xx will not fix itself, so stop retrying and say why
+            self._stopPolling();
             self._failConnect(refusal);
+            settle(-1);
             return;
           }
           throw refusal;
         }
 
         self._retry = 0;
+        self._lastPollOk = Date.now();
         if (data.you && data.you.clientId) self.clientId = data.you.clientId;
 
-        (data.events || []).forEach(function (event) {
+        var events = data.events || [];
+        events.forEach(function (event) {
+          // _handleEvent moves the cursor to this event and no further
           self._handleEvent(event);
         });
 
-        if (typeof data.seq === 'number' && data.seq > self.seq) self.seq = data.seq;
+        // a brand new client took a short tail and now stands at the head.
+        // every later poll only moves the cursor to the last event it actually
+        // received, which is what stops events being skipped when a backlog is
+        // larger than one page
+        if (self._fresh && typeof data.seq === 'number' && data.seq > self.seq) {
+          self.seq = data.seq;
+        }
+        if (events.length) self._fresh = false;
+
+        if (data.dropped) {
+          self._debug('the log was pruned past this client, some events are gone');
+          self.emit('gap', { since: self.seq });
+        }
+
         if (data.globals) self.globals = data.globals;
 
         if (data.members) {
@@ -562,19 +632,22 @@
         }
 
         self.emit('poll', data);
-        finish(POLL_GAP_MS);
+        // a full page means there is more waiting: come straight back
+        settle(data.more ? 0 : POLL_GAP_MS);
       })
       .catch(function (err) {
+        if (settled) return;
         self._debug('poll failed', err);
         if (!self.connected) {
           self._retry += 1;
           if (self._retry > 3) {
             self._failConnect(err);
+            settle(-1);
             return;
           }
         }
         var delay = Math.min(1000 * Math.pow(2, self._retry), 15000);
-        finish(delay);
+        settle(delay);
       });
   };
 
@@ -785,7 +858,6 @@
     if (data.clientId) this.clientId = data.clientId;
     if (data.name) this.name = data.name;
     this.globals = data.globals || {};
-    if (typeof data.seq === 'number') this.seq = data.seq;
     this.members = data.members || [];
 
     var self = this;
@@ -964,8 +1036,10 @@
 
     setTimeout(function () {
       if (self._closing || self.connected) return;
-      if (self.transport === 'poll') self._pollLoop();
-      else self._openWebSocket();
+      self._reconnects += 1;
+      if (self._wsAllowed) return self._openWebSocket();
+      if (self.transport === 'poll') return self._pollLoop();
+      self._startPolling();
     }, delay);
   };
 
@@ -1093,6 +1167,28 @@
 
     transport: function () {
       return api.client ? api.client.transport : null;
+    },
+
+    /**
+     * Everything you need to tell "the network is bad" apart from "this page is
+     * running a stale copy". Check version first: if it is not what you put in
+     * the repo, the browser is serving a cached file.
+     */
+    diagnostics: function () {
+      var c = api.client;
+      if (!c) return { version: VERSION, connected: false, transport: null };
+      return {
+        version: VERSION,
+        connected: c.connected,
+        transport: c.transport,
+        wsAllowed: c._wsAllowed,
+        clientId: c.clientId,
+        name: c.name,
+        room: c.currentRoom || null,
+        seq: c.seq,
+        reconnects: c._reconnects,
+        msSinceLastPoll: c._lastPollOk ? Date.now() - c._lastPollOk : null
+      };
     },
 
     disconnect: function () {

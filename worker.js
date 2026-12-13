@@ -37,13 +37,15 @@
  *   database is for. No Durable Object, no WebSocket server, no extra service.
  */
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 
 const MAX_TEXT = 4000;
 const MAX_KEY = 64;
 const MAX_NAME = 32;
 const MAX_WAIT = 15000;
 const EVENT_KEEP = 400;
+const EVENT_PAGE = 300;   // most events one poll will hand back
+const EVENT_TAIL = 50;    // what a brand new client gets instead of the whole log
 
 const PRESENCE_TTL = 35000;
 const PRESENCE_REFRESH = 10000;
@@ -89,9 +91,23 @@ function clampInt(value, min, max, fallback) {
 /* ------------------------------- origins ------------------------------- */
 
 function normalizeOrigin(value) {
-  return String(value || '').trim().replace(/\/+$/, '').toLowerCase();
+  const raw = String(value || '').trim().toLowerCase().replace(/\/+$/, '');
+  if (!raw) return '';
+  if (raw === 'null') return 'null';
+  if (raw.indexOf('*') !== -1) return raw;
+  // tolerate "https://site.github.io/wirestringjs/" and "site.github.io"
+  const withScheme = raw.indexOf('://') === -1 ? 'https://' + raw : raw;
+  try {
+    return new URL(withScheme).origin;
+  } catch (err) {
+    return raw;
+  }
 }
 
+/**
+ * No ALLOWED_ORIGINS variable, an empty one, or '*' means the worker accepts
+ * any host. Set it to a comma separated list to lock the worker to those hosts.
+ */
 function parseAllowList(env) {
   const raw = env && env.ALLOWED_ORIGINS != null ? String(env.ALLOWED_ORIGINS) : '*';
   const parts = raw.split(',').map(normalizeOrigin).filter(Boolean);
@@ -200,13 +216,37 @@ async function insertEvent(db, type, room, payload) {
   return event;
 }
 
-async function readEvents(db, since, room) {
+async function readEvents(db, since, room, limit) {
+  const cap = limit || EVENT_PAGE;
   const sql = room
-    ? 'SELECT seq, type, room, data, at FROM ws_events WHERE seq > ? AND (room = ? OR room IS NULL) ORDER BY seq ASC LIMIT 300'
-    : 'SELECT seq, type, room, data, at FROM ws_events WHERE seq > ? ORDER BY seq ASC LIMIT 300';
+    ? 'SELECT seq, type, room, data, at FROM ws_events WHERE seq > ? AND (room = ? OR room IS NULL) ORDER BY seq ASC LIMIT ' + cap
+    : 'SELECT seq, type, room, data, at FROM ws_events WHERE seq > ? ORDER BY seq ASC LIMIT ' + cap;
   const statement = room ? db.prepare(sql).bind(since, room) : db.prepare(sql).bind(since);
   const result = await statement.all();
   return (result.results || []).map(hydrateEvent);
+}
+
+/**
+ * A client with no cursor wants the recent past, not the entire log, and it
+ * wants to be told where the present is. Handing it a tail plus the head seq
+ * means it starts at the head and never skips anything afterwards.
+ */
+async function readTailEvents(db, room, limit) {
+  const cap = limit || EVENT_TAIL;
+  const sql = room
+    ? 'SELECT seq, type, room, data, at FROM ws_events WHERE room = ? OR room IS NULL ORDER BY seq DESC LIMIT ' + cap
+    : 'SELECT seq, type, room, data, at FROM ws_events ORDER BY seq DESC LIMIT ' + cap;
+  const statement = room ? db.prepare(sql).bind(room) : db.prepare(sql);
+  const result = await statement.all();
+  return (result.results || []).map(hydrateEvent).reverse();
+}
+
+/** Oldest seq still in the log for this scope. Below it, history is gone. */
+async function oldestSeq(db, room) {
+  const row = room
+    ? await db.prepare('SELECT COALESCE(MIN(seq), 0) AS m FROM ws_events WHERE room = ? OR room IS NULL').bind(room).first()
+    : await db.prepare('SELECT COALESCE(MIN(seq), 0) AS m FROM ws_events').first();
+  return (row && row.m) || 0;
 }
 
 async function latestSeq(db, room) {
@@ -316,18 +356,43 @@ async function handlePoll(db, url, cors) {
   const name = cleanName(url.searchParams.get('name')) || (clientId ? 'guest-' + clientId.slice(-4) : 'guest');
 
   await touchPresence(db, clientId, name, room);
-  if (waitMs > 0) await waitForEvents(db, since, room, waitMs);
+  if (waitMs > 0 && since > 0) await waitForEvents(db, since, room, waitMs);
 
-  const events = await readEvents(db, since, room);
+  const latest = await latestSeq(db, null);
+  let events;
+  let seq;
+  let more = false;
+  let dropped = false;
+
+  if (since <= 0) {
+    // no cursor: recent tail, and stand at the head
+    events = await readTailEvents(db, room, EVENT_TAIL);
+    seq = latest;
+  } else {
+    events = await readEvents(db, since, room, EVENT_PAGE);
+    // where this response actually got to, NOT where the world got to: the
+    // difference is exactly the events that used to be skipped
+    seq = events.length ? events[events.length - 1].seq : since;
+    more = events.length >= EVENT_PAGE;
+    if (events.length) {
+      const floor = await oldestSeq(db, room);
+      // the client asked from below the oldest surviving event: the log was
+      // pruned past its cursor and those events are gone for good
+      dropped = floor > since + 1;
+    }
+  }
+
   const globals = await readGlobals(db);
   const presence = await readPresence(db);
   const rooms = await readRooms(db);
-  const seq = await latestSeq(db, null);
 
   return jsonResponse({
     ok: true,
     version: VERSION,
     seq: seq,
+    latest: latest,
+    more: more,
+    dropped: dropped,
     you: clientId ? { clientId: clientId, name: name, room: room || null } : null,
     events: events,
     globals: globals,
@@ -457,6 +522,8 @@ export default {
     const db = env && env.WIRESTRING_DB;
 
     if (url.pathname === '/' || url.pathname === '/health') {
+      // always readable from anywhere: this is how a page finds out why it was
+      // refused, so it must not itself be blocked by the origin lock
       return jsonResponse({
         ok: true,
         service: 'wirestring',
@@ -465,9 +532,16 @@ export default {
         databaseBound: Boolean(db),
         transports: ['poll'],
         originLocked: allowList !== null,
-        allowedOrigins: allowList
-      }, 200, cors);
+        originMode: allowList === null ? 'open' : 'locked',
+        allowedOrigins: allowList,
+        originSeen: origin === null ? null : origin,
+        originAllowed: originAllowed(allowList, origin)
+      }, 200, corsHeaders(null, origin));
     }
+
+    // refusals are returned with an open CORS header on purpose: the page needs
+    // to read the reason, and these responses carry no data
+    const refusalCors = Object.assign({}, cors, { 'access-control-allow-origin': '*' });
 
     if (!originAllowed(allowList, origin)) {
       if (!origin) {
@@ -477,15 +551,16 @@ export default {
           hint: 'This worker is locked to specific origins and this request had no Origin header. ' +
             'A page opened with file:// sends Origin: null, so add "null" to ALLOWED_ORIGINS, ' +
             'or use "*" while experimenting.'
-        }, 403, cors);
+        }, 403, refusalCors);
       }
       return jsonResponse({
         ok: false,
         error: 'origin_not_allowed',
         origin: origin,
         allowedOrigins: allowList,
-        hint: 'Add this exact origin to ALLOWED_ORIGINS in the worker settings.'
-      }, 403, cors);
+        hint: 'Add this exact origin to ALLOWED_ORIGINS in the worker settings. ' +
+          'Open /health to see the origin this page is sending.'
+      }, 403, refusalCors);
     }
 
     if (!db) {
@@ -494,7 +569,7 @@ export default {
         error: 'missing_database_binding',
         hint: 'Create a D1 database, then add a binding named WIRESTRING_DB pointing at it ' +
           '(Worker -> Settings -> Bindings -> Add -> D1 database).'
-      }, 500, cors);
+      }, 500, refusalCors);
     }
 
     if (url.pathname === '/ws') {

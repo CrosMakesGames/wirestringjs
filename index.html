@@ -156,7 +156,7 @@
 </head>
 <body>
 <header>
-  <h1>Wirestring <span class="ver">chatroom</span></h1>
+  <h1>Wirestring <span class="ver" id="ver">chatroom</span></h1>
   <span id="status" class="status">not connected</span>
 </header>
 
@@ -179,7 +179,7 @@
   <div id="error" class="err"></div>
 </main>
 
-<script src="https://cdn.jsdelivr.net/gh/crosmakesgames/wirestringjs@main/wirestring.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/crosmakesgames/wirestringjs@main/wirestring.js?v=0.4.0"></script>
 <script>
   if (!window.Wirestring) {
     document.write('<script src="wirestring.js"><\/script>');
@@ -217,6 +217,9 @@
   write('wirestring.name', NAME);
 
   urlEl.value = params.get('worker') || read('wirestring.worker') || '';
+  if (window.wirestring && window.wirestring.version) {
+    $('ver').textContent = 'v' + window.wirestring.version;
+  }
 
   function setStatus(kind, text) {
     statusEl.className = 'status' + (kind ? ' ' + kind : '');
@@ -281,6 +284,9 @@
       room = await window.wirestring.connectRoom(ROOM);
       room.on('message', append);
 
+      client.on('gap', function () {
+        system('some messages were missed while you were disconnected');
+      });
       client.on('disconnect', function () { setStatus('off', 'reconnecting...'); });
       client.on('reconnecting', function () { setStatus('wait', 'reconnecting...'); });
       client.on('connect', function () { setStatus('on', 'online as ' + NAME); });
