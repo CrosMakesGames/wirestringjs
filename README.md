@@ -1,5 +1,19 @@
 # wirestring
 
+Quick setup
+1. Create a worker
+2. Paste in the contents of 'worker.js'
+3. Create a D1SQLLite database, name it whatever.
+4. Go to the worker's setting and add a binding
+5. Variable name: **WIRESTRING_DB**
+6. D1 Database: select the one you made on step 3
+7. Runtime variable and secrets, create a variable
+8. Key: **ALLOWED_ORIGINS**
+9. Value: Your site's domain. You dont need to make a variable if you want wildcard management (fine for small games, definitely not for chatrooms or account management systems)
+10. Make the frontend and link the worker's url. Then your done.
+
+
+***
 Realtime rooms and shared variables for static pages, on one Cloudflare Worker
 or on many. No build step, no dependencies, no server of your own.
 
