@@ -37,7 +37,7 @@
  *   database is for. No Durable Object, no WebSocket server, no extra service.
  */
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 
 const MAX_TEXT = 4000;
 const MAX_KEY = 64;
@@ -508,12 +508,117 @@ async function handleSend(db, request, url, cors) {
 
 /* -------------------------------- entry -------------------------------- */
 
+function describeError(err) {
+  if (!err) return { name: 'Error', message: 'unknown error', cause: null };
+  const cause = err.cause ? String(err.cause.message || err.cause) : null;
+  return {
+    name: String(err.name || 'Error'),
+    message: String(err.message || err),
+    cause: cause
+  };
+}
+
+/**
+ * Ask the database to do each kind of thing the worker needs, one at a time, and
+ * report what happened. When a page cannot connect this says which call is at
+ * fault instead of leaving a bare 500 with no explanation.
+ * Everything here touches a throwaway table, never your rooms or messages.
+ */
+async function deepCheck(db) {
+  // what the binding actually offers. every probe here is guarded: a binding
+  // that throws on prepare must be reported, not allowed to escape
+  const report = {
+    binding: (function () {
+      const info = { ok: false, result: '' };
+      try {
+        const stmt = db && typeof db.prepare === 'function' ? db.prepare('SELECT 1') : null;
+        info.result = 'prepare=' + typeof (db && db.prepare) +
+          ' batch=' + typeof (db && db.batch) +
+          ' exec=' + typeof (db && db.exec) +
+          ' all=' + typeof (stmt && stmt.all) +
+          ' first=' + typeof (stmt && stmt.first) +
+          ' run=' + typeof (stmt && stmt.run);
+        info.ok = true;
+      } catch (err) {
+        info.result = 'prepare threw: ' + String((err && err.message) || err);
+      }
+      return info;
+    })()
+  };
+
+  const step = async function (label, fn) {
+    try {
+      report[label] = { ok: true, result: await fn() };
+    } catch (err) {
+      report[label] = Object.assign({ ok: false }, describeError(err));
+    }
+  };
+
+  await step('exec_probe', async function () {
+    if (typeof db.exec !== 'function') return 'exec is not available';
+    await db.exec('CREATE TABLE IF NOT EXISTS ws_probe (id INTEGER PRIMARY KEY, at INTEGER NOT NULL)');
+    return 'exec ran';
+  });
+
+  await step('create_table', async function () {
+    await db.batch([
+      db.prepare('CREATE TABLE IF NOT EXISTS ws_probe (id INTEGER PRIMARY KEY, at INTEGER NOT NULL)')
+    ]);
+    return 'ws_probe ready';
+  });
+
+  await step('write_run', async function () {
+    const result = await db.prepare('INSERT INTO ws_probe (id, at) VALUES (?, ?)').bind(1, Date.now()).run();
+    return result && result.meta ? 'wrote row ' + result.meta.last_row_id : 'wrote row';
+  });
+
+  await step('read_first', async function () {
+    const row = await db.prepare('SELECT at FROM ws_probe WHERE id = ?').bind(1).first();
+    return row ? 'found a row' : 'no row';
+  });
+
+  await step('read_all', async function () {
+    const result = await db.prepare('SELECT id FROM ws_probe').all();
+    return (result.results || []).length + ' rows';
+  });
+
+  await step('delete_run', async function () {
+    await db.prepare('DELETE FROM ws_probe WHERE id = ?').bind(1).run();
+    return 'cleaned up';
+  });
+
+  await step('read_events', async function () {
+    const result = await db.prepare('SELECT seq FROM ws_events ORDER BY seq DESC LIMIT 3').all();
+    return (result.results || []).length + ' rows';
+  });
+
+  await step('read_globals', async function () {
+    const result = await db.prepare('SELECT name FROM ws_globals').all();
+    return (result.results || []).length + ' rows';
+  });
+
+  await step('read_presence', async function () {
+    const result = await db.prepare('SELECT client_id FROM ws_presence LIMIT 3').all();
+    return (result.results || []).length + ' rows';
+  });
+
+  await step('read_rooms', async function () {
+    const result = await db.prepare('SELECT name FROM ws_rooms LIMIT 3').all();
+    return (result.results || []).length + ' rows';
+  });
+
+  return report;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const allowList = parseAllowList(env);
     const origin = request.headers.get('Origin');
     const cors = corsHeaders(allowList, origin);
+    // refusals and errors carry an open CORS header on purpose: the page has to
+    // be able to read the reason, and these responses hold no data
+    const readableCors = Object.assign({}, cors, { 'access-control-allow-origin': '*' });
 
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: cors });
@@ -524,7 +629,7 @@ export default {
     if (url.pathname === '/' || url.pathname === '/health') {
       // always readable from anywhere: this is how a page finds out why it was
       // refused, so it must not itself be blocked by the origin lock
-      return jsonResponse({
+      const payload = {
         ok: true,
         service: 'wirestring',
         version: VERSION,
@@ -536,60 +641,79 @@ export default {
         allowedOrigins: allowList,
         originSeen: origin === null ? null : origin,
         originAllowed: originAllowed(allowList, origin)
-      }, 200, corsHeaders(null, origin));
+      };
+      if (url.searchParams.get('deep') === '1') {
+        payload.deep = db
+          ? await deepCheck(db)
+          : { binding: { ok: false, message: 'no WIRESTRING_DB binding' } };
+      }
+      return jsonResponse(payload, 200, corsHeaders(null, origin));
     }
 
-    // refusals are returned with an open CORS header on purpose: the page needs
-    // to read the reason, and these responses carry no data
-    const refusalCors = Object.assign({}, cors, { 'access-control-allow-origin': '*' });
-
-    if (!originAllowed(allowList, origin)) {
-      if (!origin) {
+    // Anything below can throw: a statement the database refuses, a missing
+    // table, a binding that is not what it claims. Uncaught, the runtime answers
+    // with a bare 1101 page carrying no CORS header, so the page cannot even
+    // read why it failed. That must never happen again.
+    try {
+      if (!originAllowed(allowList, origin)) {
+        if (!origin) {
+          return jsonResponse({
+            ok: false,
+            error: 'missing_origin',
+            hint: 'This worker is locked to specific origins and this request had no Origin header. ' +
+              'A page opened with file:// sends Origin: null, so add "null" to ALLOWED_ORIGINS, ' +
+              'or use "*" while experimenting.'
+          }, 403, readableCors);
+        }
         return jsonResponse({
           ok: false,
-          error: 'missing_origin',
-          hint: 'This worker is locked to specific origins and this request had no Origin header. ' +
-            'A page opened with file:// sends Origin: null, so add "null" to ALLOWED_ORIGINS, ' +
-            'or use "*" while experimenting.'
-        }, 403, refusalCors);
+          error: 'origin_not_allowed',
+          origin: origin,
+          allowedOrigins: allowList,
+          hint: 'Add this exact origin to ALLOWED_ORIGINS in the worker settings. ' +
+            'Open /health to see the origin this page is sending.'
+        }, 403, readableCors);
       }
+
+      if (!db) {
+        return jsonResponse({
+          ok: false,
+          error: 'missing_database_binding',
+          hint: 'Create a D1 database, then add a binding named WIRESTRING_DB pointing at it ' +
+            '(Worker -> Settings -> Bindings -> Add -> D1 database).'
+        }, 500, readableCors);
+      }
+
+      if (url.pathname === '/ws') {
+        return jsonResponse({
+          ok: false,
+          error: 'websockets_not_available',
+          hint: 'This worker uses HTTP polling, so connect without a WebSocket.'
+        }, 426, cors);
+      }
+
+      if (url.pathname === '/poll' && request.method === 'GET') {
+        await ensureSchema(db);
+        return await handlePoll(db, url, cors);
+      }
+
+      if (url.pathname === '/send') {
+        await ensureSchema(db);
+        return await handleSend(db, request, url, cors);
+      }
+
+      return jsonResponse({ ok: false, error: 'not_found', path: url.pathname }, 404, cors);
+    } catch (err) {
+      const detail = describeError(err);
       return jsonResponse({
         ok: false,
-        error: 'origin_not_allowed',
-        origin: origin,
-        allowedOrigins: allowList,
-        hint: 'Add this exact origin to ALLOWED_ORIGINS in the worker settings. ' +
-          'Open /health to see the origin this page is sending.'
-      }, 403, refusalCors);
+        error: 'worker_exception',
+        name: detail.name,
+        message: detail.message,
+        cause: detail.cause,
+        path: url.pathname,
+        hint: 'Open /health?deep=1 on this worker to see which database call fails.'
+      }, 500, readableCors);
     }
-
-    if (!db) {
-      return jsonResponse({
-        ok: false,
-        error: 'missing_database_binding',
-        hint: 'Create a D1 database, then add a binding named WIRESTRING_DB pointing at it ' +
-          '(Worker -> Settings -> Bindings -> Add -> D1 database).'
-      }, 500, refusalCors);
-    }
-
-    if (url.pathname === '/ws') {
-      return jsonResponse({
-        ok: false,
-        error: 'websockets_not_available',
-        hint: 'This worker uses HTTP polling, so connect without a WebSocket.'
-      }, 426, cors);
-    }
-
-    if (url.pathname === '/poll' && request.method === 'GET') {
-      await ensureSchema(db);
-      return handlePoll(db, url, cors);
-    }
-
-    if (url.pathname === '/send') {
-      await ensureSchema(db);
-      return handleSend(db, request, url, cors);
-    }
-
-    return jsonResponse({ ok: false, error: 'not_found', path: url.pathname }, 404, cors);
   }
 };

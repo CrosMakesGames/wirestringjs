@@ -179,7 +179,7 @@
   <div id="error" class="err"></div>
 </main>
 
-<script src="https://cdn.jsdelivr.net/gh/crosmakesgames/wirestringjs@main/wirestring.js?v=0.4.0"></script>
+<script src="https://cdn.jsdelivr.net/gh/crosmakesgames/wirestringjs@main/wirestring.js?v=0.4.2"></script>
 <script>
   if (!window.Wirestring) {
     document.write('<script src="wirestring.js"><\/script>');
@@ -284,6 +284,9 @@
       room = await window.wirestring.connectRoom(ROOM);
       room.on('message', append);
 
+      client.on('send:failed', function (evt) {
+        if (evt && evt.t === 'chat') system('message did not send, try again');
+      });
       client.on('gap', function () {
         system('some messages were missed while you were disconnected');
       });

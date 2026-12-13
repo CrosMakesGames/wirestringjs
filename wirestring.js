@@ -21,7 +21,7 @@
 (function (root) {
   'use strict';
 
-  var VERSION = '0.4.1';
+  var VERSION = '0.4.2';
   var PING_MS = 25000;
   var POLL_WAIT_MS = 10000;   // how long /poll may hold open waiting for news
   var POLL_GAP_MS = 250;      // pause between two polls
@@ -142,8 +142,16 @@
     if (data && data.error === 'missing_database_binding') {
       return 'wirestring: the worker is missing its WIRESTRING_DB database binding.';
     }
+    if (data && data.error === 'worker_exception') {
+      // the worker caught something it could not handle. say what it said,
+      // because a bare "HTTP 500" tells nobody anything
+      return 'wirestring: the worker threw an error: ' + (data.message || 'no message') +
+        (data.cause ? ' (' + data.cause + ')' : '') +
+        '. Open /health?deep=1 on the worker to see which database call fails.';
+    }
     if (data && data.error) {
-      return 'wirestring: worker refused the request (' + data.error + ')';
+      return 'wirestring: worker refused the request (' + data.error +
+        (data.message ? ': ' + data.message : '') + ')';
     }
     return 'wirestring: worker returned HTTP ' + status;
   }
@@ -575,10 +583,20 @@
             settle(-1);
             return;
           }
+          // a 5xx might be a blip, but a worker that keeps failing will never
+          // connect, so give up and report it instead of retrying in silence
+          self._serverErrors = (self._serverErrors || 0) + 1;
+          if (self._serverErrors >= 3) {
+            self._stopPolling();
+            self._failConnect(refusal);
+            settle(-1);
+            return;
+          }
           throw refusal;
         }
 
         self._retry = 0;
+        self._serverErrors = 0;
         self._lastPollOk = Date.now();
         if (data.you && data.you.clientId) self.clientId = data.you.clientId;
 
