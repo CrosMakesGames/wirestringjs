@@ -21,9 +21,10 @@
 (function (root) {
   'use strict';
 
-  var VERSION = '0.1.0';
+  var VERSION = '0.2.0';
   var PING_MS = 25000;
-  var POLL_MS = 900;
+  var POLL_WAIT_MS = 10000;   // how long /poll may hold open waiting for news
+  var POLL_GAP_MS = 250;      // pause between two polls
   var REQUEST_TIMEOUT_MS = 8000;
 
   /* ------------------------------------------------------------------ *
@@ -296,7 +297,6 @@
     this._lastPong = 0;
     this._pingTimer = null;
     this._pollTimer = null;
-    this._pollBusy = false;
     this._connectPromise = null;
     this._connectResolve = null;
     this._connectReject = null;
@@ -319,11 +319,46 @@
 
     if (this.opts.transport === 'poll') {
       this._startPolling();
-    } else {
+    } else if (this.opts.transport === 'ws') {
       this._openWebSocket();
+    } else {
+      this._probeTransport();
     }
 
     return this._connectPromise;
+  };
+
+  /**
+   * Ask the worker what it speaks before opening a socket. A worker with no
+   * Durable Object only does HTTP polling, and a doomed WebSocket attempt
+   * costs a round trip plus a scary console error.
+   */
+  Client.prototype._probeTransport = function () {
+    var self = this;
+    var settled = false;
+    var timer = setTimeout(function () {
+      if (settled) return;
+      settled = true;
+      self._startPolling();
+    }, 3000);
+
+    fetch(this._httpUrl('/health'), { cache: 'no-store' })
+      .then(function (response) { return response.json(); })
+      .then(function (data) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        self.emit('health', data);
+        var transports = (data && data.transports) || ['ws'];
+        if (transports.indexOf('ws') !== -1) self._openWebSocket();
+        else self._startPolling();
+      })
+      .catch(function () {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        self._startPolling();
+      });
   };
 
   Client.prototype._openWebSocket = function () {
@@ -418,24 +453,28 @@
     this.transport = 'poll';
     this.emit('transport', 'poll');
     this._stopPolling();
-    this._pollOnce(true);
-    var self = this;
-    this._pollTimer = setInterval(function () {
-      self._pollOnce(false);
-    }, POLL_MS);
+    this._pollLoop();
   };
 
   Client.prototype._stopPolling = function () {
     if (this._pollTimer) {
-      clearInterval(this._pollTimer);
+      clearTimeout(this._pollTimer);
       this._pollTimer = null;
     }
   };
 
-  Client.prototype._pollOnce = function () {
-    if (this._pollBusy) return;
+  Client.prototype._pollLoop = function () {
     var self = this;
-    this._pollBusy = true;
+    if (this._closing) return;
+    this._pollOnce(function (delay) {
+      if (self._closing) return;
+      self._pollTimer = setTimeout(function () { self._pollLoop(); }, delay);
+    });
+  };
+
+  Client.prototype._pollOnce = function (done) {
+    var self = this;
+    var finish = typeof done === 'function' ? done : function () {};
 
     var params = [
       'since=' + this.seq,
@@ -443,6 +482,8 @@
       'name=' + encode(this.name)
     ];
     if (this.currentRoom) params.push('room=' + encode(this.currentRoom));
+    // the first call returns at once; afterwards the worker holds it open
+    params.push('wait=' + (this.connected ? POLL_WAIT_MS : 0));
 
     fetch(this._httpUrl('/poll') + '?' + params.join('&'), { cache: 'no-store' })
       .then(function (response) {
@@ -452,7 +493,6 @@
           .then(function (data) { return { status: status, data: data }; });
       })
       .then(function (result) {
-        self._pollBusy = false;
         var data = result.data;
 
         if (!data || data.ok !== true) {
@@ -465,6 +505,7 @@
           throw refusal;
         }
 
+        self._retry = 0;
         if (data.you && data.you.clientId) self.clientId = data.you.clientId;
 
         (data.events || []).forEach(function (event) {
@@ -477,12 +518,12 @@
         if (data.members) {
           self.members = data.members;
           if (self.currentRoom) {
-            var joined = self._ensureRoom(self.currentRoom);
-            joined.members = data.members;
+            var current = self._ensureRoom(self.currentRoom);
+            current.members = data.members;
             for (var m = 0; m < data.members.length; m += 1) {
-              if (data.members[m].clientId === self.clientId) joined.joined = true;
+              if (data.members[m].clientId === self.clientId) current.joined = true;
             }
-            joined.emit('presence', data.members);
+            current.emit('presence', data.members);
           }
         }
 
@@ -492,7 +533,6 @@
 
         if (!self.connected) {
           self.connected = true;
-          self._retry = 0;
           self.emit('connect', { transport: 'poll', clientId: self.clientId });
           self.emit('globals', self.globals);
           self._flush();
@@ -505,14 +545,19 @@
         }
 
         self.emit('poll', data);
+        finish(POLL_GAP_MS);
       })
       .catch(function (err) {
-        self._pollBusy = false;
         self._debug('poll failed', err);
         if (!self.connected) {
           self._retry += 1;
-          if (self._retry > 3) self._failConnect(err);
+          if (self._retry > 3) {
+            self._failConnect(err);
+            return;
+          }
         }
+        var delay = Math.min(1000 * Math.pow(2, self._retry), 15000);
+        finish(delay);
       });
   };
 
@@ -525,6 +570,7 @@
     };
     if (message.room) body.room = message.room;
     if (message.name) body.name = message.name;
+    if (message.nonce) body.nonce = message.nonce;
     if (Object.prototype.hasOwnProperty.call(message, 'value')) body.value = message.value;
     if (Object.prototype.hasOwnProperty.call(message, 'text')) body.text = message.text;
 
@@ -543,10 +589,12 @@
           var acked = self._ensureRoom(data.joined);
           acked.joined = true;
           self._resolvePending('join:' + data.joined, null, acked);
-          self._pollOnce();
         }
         if (data.left) {
-          self._resolvePending('leave:' + data.left, null, self._ensureRoom(data.left));
+          var left = self._ensureRoom(data.left);
+          left.joined = false;
+          if (self.currentRoom === data.left) self.currentRoom = null;
+          self._resolvePending('leave:' + data.left, null, left);
         }
       })
       .catch(function (err) {
@@ -640,6 +688,9 @@
         delete self._pending[key];
         resolve(room);
       }, REQUEST_TIMEOUT_MS);
+
+      room.joined = false;
+      if (self.currentRoom === room.name) self.currentRoom = null;
 
       self._pending[key] = {
         resolve: function () {
@@ -896,7 +947,7 @@
 
     setTimeout(function () {
       if (self._closing || self.connected) return;
-      if (self.transport === 'poll') self._pollOnce(true);
+      if (self.transport === 'poll') self._pollLoop();
       else self._openWebSocket();
     }, delay);
   };

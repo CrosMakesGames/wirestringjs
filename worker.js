@@ -1,77 +1,97 @@
 /**
- * Wirestring.js: worker + Durable Object (phase 1)
- * =================================================
+ * Wirestring.js: worker (phase 1)
+ * ===============================
  *
- * HOW TO DEPLOY (Cloudflare dashboard, no CLI):
+ * No Durable Objects. One D1 database. Paste this file, bind the database,
+ * deploy. Tables are created automatically on the first request.
+ *
+ * SETUP (Cloudflare dashboard, no CLI)
  *
  *   1. Workers & Pages -> Create -> Worker -> name it -> Deploy.
- *   2. "Edit code" -> delete everything -> paste this ENTIRE file -> Deploy.
- *   3. Settings -> Bindings -> Add -> "Durable Object namespace"
- *        Variable name:  WIRESTRING_HUB
- *        Class name:     WirestringHub
- *      (Cloudflare creates the namespace + migration for you.)
+ *
+ *   2. Storage & Databases -> D1 SQL Database -> Create database
+ *      Name it anything, for example: wirestring
+ *
+ *   3. Back in your Worker: Settings -> Bindings -> Add -> D1 database
+ *        Variable name: WIRESTRING_DB
+ *        D1 database:   the one from step 2
+ *
  *   4. Settings -> Variables and Secrets -> Add (Text)
- *        ALLOWED_ORIGINS = https://yourname.github.io
- *      Use "*" to allow every origin while you are experimenting.
- *   5. Visit https://<your-worker>.workers.dev/health to confirm.
+ *        ALLOWED_ORIGINS = https://crosmakesgames.github.io
+ *      Use "*" while you are experimenting, then lock it down.
+ *
+ *   5. "Edit code" -> select everything -> paste this ENTIRE file -> Deploy.
+ *
+ *   6. Open https://<your-worker>.workers.dev/health
+ *      Expect "databaseBound": true
  *
  * ENDPOINTS
- *   GET  /health   -> JSON status / config
- *   GET  /ws       -> WebSocket upgrade (primary transport)
- *   GET  /poll     -> long-poll read (fallback transport)
- *   POST /send     -> send a message (fallback transport)
+ *   GET  /health  -> config check
+ *   GET  /poll    -> events since a sequence number (holds open for new ones)
+ *   POST /send    -> chat, rooms, globals
  *
- * ENV VARS
- *   ALLOWED_ORIGINS    comma separated origins. "*" = allow all.
- *                      Supports a wildcard: https://*.github.io
- *                      Add "null" to allow pages opened from file://
- *   WIRESTRING_HISTORY how many chat events to keep (default 250)
+ * WHY A DATABASE AND NOT JUST MEMORY
+ *   A Worker has no memory between requests. Two players in the same room are
+ *   handled by two separate invocations that cannot see each other, so the
+ *   shared state has to live somewhere both can reach. That is what the D1
+ *   database is for. No Durable Object, no WebSocket server, no extra service.
  */
 
-const VERSION = '0.1.0';
-const HUB_NAME = 'wirestring-hub';
-const DEFAULT_HISTORY = 250;
+const VERSION = '0.2.0';
+
 const MAX_TEXT = 4000;
 const MAX_KEY = 64;
 const MAX_NAME = 32;
-const MAX_ID = 64;
-const POLLER_TTL = 30000;
+const MAX_WAIT = 15000;
+const EVENT_KEEP = 400;
 
-/* ------------------------------------------------------------------ *
- * helpers
- * ------------------------------------------------------------------ */
+const PRESENCE_TTL = 35000;
+const PRESENCE_REFRESH = 10000;
+
+const CORS_METHODS = 'GET, POST, OPTIONS';
+const CORS_HEADERS = 'content-type';
+
+/* ------------------------------- helpers ------------------------------- */
 
 function jsonResponse(body, status, cors) {
-  const headers = {
-    'content-type': 'application/json; charset=utf-8',
-    'cache-control': 'no-store'
-  };
-  if (cors) {
-    for (const key of Object.keys(cors)) headers[key] = cors[key];
-  }
   return new Response(JSON.stringify(body, null, 2), {
     status: status || 200,
-    headers: headers
+    headers: Object.assign({
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store'
+    }, cors || {})
   });
 }
 
+function sleep(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
+
+function cleanName(value, max) {
+  return String(value == null ? '' : value)
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, max || MAX_NAME);
+}
+
+function cleanKey(value) {
+  return cleanName(value, MAX_KEY);
+}
+
+function clampInt(value, min, max, fallback) {
+  const parsed = parseInt(value, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  if (parsed < min) return min;
+  if (parsed > max) return max;
+  return parsed;
+}
+
+/* ------------------------------- origins ------------------------------- */
+
 function normalizeOrigin(value) {
-  return String(value == null ? '' : value).trim().replace(/\/+$/, '').toLowerCase();
+  return String(value || '').trim().replace(/\/+$/, '').toLowerCase();
 }
 
-function escapeRx(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function matchesOrigin(pattern, origin) {
-  if (pattern === '*') return true;
-  if (pattern === origin) return true;
-  if (pattern.indexOf('*') === -1) return false;
-  const rx = new RegExp('^' + pattern.split('*').map(escapeRx).join('.*') + '$');
-  return rx.test(origin);
-}
-
-/** null means "allow everything". */
 function parseAllowList(env) {
   const raw = env && env.ALLOWED_ORIGINS != null ? String(env.ALLOWED_ORIGINS) : '*';
   const parts = raw.split(',').map(normalizeOrigin).filter(Boolean);
@@ -79,49 +99,349 @@ function parseAllowList(env) {
   return parts;
 }
 
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesOrigin(pattern, origin) {
+  if (pattern === origin) return true;
+  if (pattern.indexOf('*') === -1) return false;
+  const rx = new RegExp('^' + pattern.split('*').map(escapeRegex).join('.*') + '$');
+  return rx.test(origin);
+}
+
 function originAllowed(allowList, origin) {
   if (allowList === null) return true;
   if (!origin) return false;
-  const clean = normalizeOrigin(origin);
-  for (const pattern of allowList) {
-    if (matchesOrigin(pattern, clean)) return true;
-  }
-  return false;
+  const normalized = normalizeOrigin(origin);
+  return allowList.some(function (pattern) { return matchesOrigin(pattern, normalized); });
 }
 
 function corsHeaders(allowList, origin) {
-  const headers = {
-    'access-control-allow-methods': 'GET, POST, OPTIONS',
-    'access-control-allow-headers': 'content-type',
+  const base = {
+    'access-control-allow-methods': CORS_METHODS,
+    'access-control-allow-headers': CORS_HEADERS,
     'access-control-max-age': '86400',
-    vary: 'Origin'
+    'vary': 'Origin'
   };
   if (allowList === null) {
-    headers['access-control-allow-origin'] = '*';
-  } else if (origin && originAllowed(allowList, origin)) {
-    headers['access-control-allow-origin'] = origin;
+    return Object.assign({}, base, { 'access-control-allow-origin': '*' });
   }
-  return headers;
+  if (origin && originAllowed(allowList, origin)) {
+    return Object.assign({}, base, { 'access-control-allow-origin': origin });
+  }
+  return base;
 }
 
-function clean(value, max) {
-  return String(value == null ? '' : value)
-    .replace(/[\u0000-\u001f\u007f]/g, '')
-    .trim()
-    .slice(0, max);
+/* -------------------------------- schema ------------------------------- */
+
+let schemaReady = false;
+let pruneTick = 0;
+
+async function ensureSchema(db) {
+  if (schemaReady) return;
+  await db.batch([
+    db.prepare('CREATE TABLE IF NOT EXISTS ws_events (' +
+      'seq INTEGER PRIMARY KEY AUTOINCREMENT, ' +
+      'type TEXT NOT NULL, ' +
+      'room TEXT, ' +
+      'data TEXT NOT NULL, ' +
+      'at INTEGER NOT NULL)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS ws_globals (' +
+      'name TEXT PRIMARY KEY, ' +
+      'value TEXT NOT NULL, ' +
+      'at INTEGER NOT NULL)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS ws_rooms (' +
+      'name TEXT PRIMARY KEY, ' +
+      'at INTEGER NOT NULL, ' +
+      'created_by TEXT)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS ws_presence (' +
+      'client_id TEXT PRIMARY KEY, ' +
+      'name TEXT, ' +
+      'room TEXT, ' +
+      'at INTEGER NOT NULL)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS ws_events_room_seq ON ws_events (room, seq)')
+  ]);
+  schemaReady = true;
 }
 
-function safeAttachment(ws) {
-  try {
-    return ws.deserializeAttachment() || {};
-  } catch (err) {
-    return {};
+/* ------------------------------- events -------------------------------- */
+
+function hydrateEvent(row) {
+  let payload = {};
+  try { payload = JSON.parse(row.data) || {}; } catch (err) { payload = {}; }
+  return Object.assign({}, payload, {
+    seq: row.seq,
+    type: row.type,
+    at: row.at,
+    room: row.room || null
+  });
+}
+
+async function insertEvent(db, type, room, payload) {
+  const at = Date.now();
+  const data = JSON.stringify(payload || {});
+  const result = await db
+    .prepare('INSERT INTO ws_events (type, room, data, at) VALUES (?, ?, ?, ?)')
+    .bind(type, room || null, data, at)
+    .run();
+
+  pruneTick += 1;
+  if (pruneTick % 25 === 0) {
+    db.prepare('DELETE FROM ws_events WHERE seq <= (SELECT COALESCE(MAX(seq), 0) FROM ws_events) - ?')
+      .bind(EVENT_KEEP)
+      .run()
+      .catch(function () { /* pruning is best effort */ });
+  }
+
+  const seq = result && result.meta ? result.meta.last_row_id : null;
+  const event = Object.assign({}, payload || {}, { seq: seq, type: type, at: at });
+  if (room) event.room = room;
+  return event;
+}
+
+async function readEvents(db, since, room) {
+  const sql = room
+    ? 'SELECT seq, type, room, data, at FROM ws_events WHERE seq > ? AND (room = ? OR room IS NULL) ORDER BY seq ASC LIMIT 300'
+    : 'SELECT seq, type, room, data, at FROM ws_events WHERE seq > ? ORDER BY seq ASC LIMIT 300';
+  const statement = room ? db.prepare(sql).bind(since, room) : db.prepare(sql).bind(since);
+  const result = await statement.all();
+  return (result.results || []).map(hydrateEvent);
+}
+
+async function latestSeq(db, room) {
+  const row = room
+    ? await db.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM ws_events WHERE room = ? OR room IS NULL').bind(room).first()
+    : await db.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM ws_events').first();
+  return (row && row.m) || 0;
+}
+
+/** Hold the request open until something relevant happens, or time runs out. */
+async function waitForEvents(db, since, room, waitMs) {
+  if (waitMs <= 0) return;
+  if (await latestSeq(db, room) > since) return;
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    await sleep(300);
+    if (await latestSeq(db, room) > since) return;
   }
 }
 
-/* ------------------------------------------------------------------ *
- * the worker itself: origin gate + routing
- * ------------------------------------------------------------------ */
+/* ------------------------------- globals ------------------------------- */
+
+async function readGlobals(db) {
+  const result = await db.prepare('SELECT name, value FROM ws_globals').all();
+  const out = {};
+  (result.results || []).forEach(function (row) {
+    try { out[row.name] = JSON.parse(row.value); } catch (err) { out[row.name] = row.value; }
+  });
+  return out;
+}
+
+async function writeGlobal(db, name, value) {
+  await db
+    .prepare('INSERT INTO ws_globals (name, value, at) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(name) DO UPDATE SET value = excluded.value, at = excluded.at')
+    .bind(name, JSON.stringify(value === undefined ? null : value), Date.now())
+    .run();
+}
+
+/* ---------------------------- rooms, presence -------------------------- */
+
+async function ensureRoom(db, room, clientId) {
+  await db
+    .prepare('INSERT INTO ws_rooms (name, at, created_by) VALUES (?, ?, ?) ON CONFLICT(name) DO NOTHING')
+    .bind(room, Date.now(), clientId || null)
+    .run();
+}
+
+async function readRooms(db) {
+  const result = await db.prepare('SELECT name, at FROM ws_rooms ORDER BY name').all();
+  return result.results || [];
+}
+
+async function readPresence(db) {
+  const result = await db
+    .prepare('SELECT client_id, name, room, at FROM ws_presence WHERE at > ?')
+    .bind(Date.now() - PRESENCE_TTL)
+    .all();
+  return result.results || [];
+}
+
+async function touchPresence(db, clientId, name, room) {
+  if (!clientId) return;
+  const now = Date.now();
+  const existing = await db
+    .prepare('SELECT at, room FROM ws_presence WHERE client_id = ?')
+    .bind(clientId)
+    .first();
+
+  const sameRoom = (existing ? existing.room || null : null) === (room || null);
+  if (existing && sameRoom && now - existing.at < PRESENCE_REFRESH) return;
+
+  await db
+    .prepare('INSERT INTO ws_presence (client_id, name, room, at) VALUES (?, ?, ?, ?) ' +
+      'ON CONFLICT(client_id) DO UPDATE SET name = excluded.name, room = excluded.room, at = excluded.at')
+    .bind(clientId, name || clientId, room || null, now)
+    .run();
+
+  if (!existing) {
+    db.prepare('DELETE FROM ws_presence WHERE at < ?')
+      .bind(now - PRESENCE_TTL * 4)
+      .run()
+      .catch(function () { /* best effort */ });
+  }
+}
+
+function memberList(presence, room) {
+  return presence
+    .filter(function (row) { return !room || row.room === room; })
+    .map(function (row) {
+      return {
+        clientId: row.client_id,
+        name: row.name || row.client_id,
+        room: row.room || null,
+        transport: 'poll'
+      };
+    });
+}
+
+/* -------------------------------- routes ------------------------------- */
+
+async function handlePoll(db, url, cors) {
+  const since = clampInt(url.searchParams.get('since'), 0, Number.MAX_SAFE_INTEGER, 0);
+  const waitMs = clampInt(url.searchParams.get('wait'), 0, MAX_WAIT, 0);
+  const room = cleanName(url.searchParams.get('room'));
+  const clientId = cleanName(url.searchParams.get('client'), MAX_KEY);
+  const name = cleanName(url.searchParams.get('name')) || (clientId ? 'guest-' + clientId.slice(-4) : 'guest');
+
+  await touchPresence(db, clientId, name, room);
+  if (waitMs > 0) await waitForEvents(db, since, room, waitMs);
+
+  const events = await readEvents(db, since, room);
+  const globals = await readGlobals(db);
+  const presence = await readPresence(db);
+  const rooms = await readRooms(db);
+  const seq = await latestSeq(db, null);
+
+  return jsonResponse({
+    ok: true,
+    version: VERSION,
+    seq: seq,
+    you: clientId ? { clientId: clientId, name: name, room: room || null } : null,
+    events: events,
+    globals: globals,
+    rooms: rooms.map(function (row) { return { name: row.name, createdAt: row.at }; }),
+    members: memberList(presence, room || null)
+  }, 200, cors);
+}
+
+async function handleSend(db, request, url, cors) {
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'method_not_allowed' }, 405, cors);
+  }
+
+  let message = null;
+  try { message = await request.json(); } catch (err) { message = null; }
+  if (!message || typeof message !== 'object') {
+    return jsonResponse({ ok: false, error: 'bad_json' }, 400, cors);
+  }
+
+  const verb = String(message.t || message.type || '');
+  const clientId = cleanName(message.client || url.searchParams.get('client'), MAX_KEY) || 'anon';
+  const name = cleanName(message.name || url.searchParams.get('name')) || clientId;
+  const fallbackRoom = cleanName(message.room || url.searchParams.get('room'));
+
+  switch (verb) {
+    case 'ping':
+      return jsonResponse({ ok: true, pong: true }, 200, cors);
+
+    case 'join':
+    case 'create': {
+      const room = cleanName(message.room) || fallbackRoom;
+      if (!room) return jsonResponse({ ok: false, error: 'missing_room' }, 400, cors);
+      await ensureRoom(db, room, clientId);
+      await touchPresence(db, clientId, name, room);
+      await insertEvent(db, 'system', room, { text: name + ' joined #' + room });
+      return jsonResponse({ ok: true, joined: room }, 200, cors);
+    }
+
+    case 'leave': {
+      const room = cleanName(message.room) || fallbackRoom;
+      if (!room) return jsonResponse({ ok: false, error: 'missing_room' }, 400, cors);
+      await touchPresence(db, clientId, name, null);
+      await insertEvent(db, 'system', room, { text: name + ' left #' + room });
+      return jsonResponse({ ok: true, left: room }, 200, cors);
+    }
+
+    case 'chat': {
+      const text = String(message.text == null ? '' : message.text).slice(0, MAX_TEXT);
+      if (!text.trim()) return jsonResponse({ ok: false, error: 'empty_message' }, 400, cors);
+      const room = cleanName(message.room) || fallbackRoom;
+      if (!room) return jsonResponse({ ok: false, error: 'missing_room' }, 400, cors);
+
+      await ensureRoom(db, room, clientId);
+      await touchPresence(db, clientId, name, room);
+
+      const payload = { from: clientId, name: name, text: text };
+      if (typeof message.nonce === 'string' && message.nonce) {
+        payload.nonce = message.nonce.slice(0, 64);
+      }
+      const event = await insertEvent(db, 'chat', room, payload);
+      return jsonResponse({ ok: true, seq: event.seq }, 200, cors);
+    }
+
+    case 'newGlobal': {
+      const key = cleanKey(message.name);
+      if (!key) return jsonResponse({ ok: false, error: 'missing_name' }, 400, cors);
+      const existing = await db.prepare('SELECT value FROM ws_globals WHERE name = ?').bind(key).first();
+      if (existing) {
+        let value = null;
+        try { value = JSON.parse(existing.value); } catch (err) { value = existing.value; }
+        return jsonResponse({ ok: true, name: key, value: value, created: false }, 200, cors);
+      }
+      await writeGlobal(db, key, message.value);
+      await insertEvent(db, 'global', null, { name: key, value: message.value, from: clientId, created: true });
+      return jsonResponse({ ok: true, name: key, value: message.value, created: true }, 200, cors);
+    }
+
+    case 'setGlobal': {
+      const key = cleanKey(message.name);
+      if (!key) return jsonResponse({ ok: false, error: 'missing_name' }, 400, cors);
+      const existing = await db.prepare('SELECT value FROM ws_globals WHERE name = ?').bind(key).first();
+      await writeGlobal(db, key, message.value);
+      await insertEvent(db, 'global', null, { name: key, value: message.value, from: clientId, created: !existing });
+      return jsonResponse({ ok: true, name: key, value: message.value }, 200, cors);
+    }
+
+    case 'deleteGlobal': {
+      const key = cleanKey(message.name);
+      if (!key) return jsonResponse({ ok: false, error: 'missing_name' }, 400, cors);
+      await db.prepare('DELETE FROM ws_globals WHERE name = ?').bind(key).run();
+      await insertEvent(db, 'global:delete', null, { name: key, from: clientId });
+      return jsonResponse({ ok: true, name: key, deleted: true }, 200, cors);
+    }
+
+    case 'getGlobal': {
+      const key = cleanKey(message.name);
+      if (!key) return jsonResponse({ ok: false, error: 'missing_name' }, 400, cors);
+      const row = await db.prepare('SELECT value FROM ws_globals WHERE name = ?').bind(key).first();
+      let value = null;
+      if (row) { try { value = JSON.parse(row.value); } catch (err) { value = row.value; } }
+      return jsonResponse({ ok: true, name: key, value: value, exists: Boolean(row) }, 200, cors);
+    }
+
+    case 'globals': {
+      const globals = await readGlobals(db);
+      return jsonResponse({ ok: true, globals: globals }, 200, cors);
+    }
+
+    default:
+      return jsonResponse({ ok: false, error: 'unknown_type', t: verb }, 400, cors);
+  }
+}
+
+/* -------------------------------- entry -------------------------------- */
 
 export default {
   async fetch(request, env) {
@@ -129,597 +449,72 @@ export default {
     const allowList = parseAllowList(env);
     const origin = request.headers.get('Origin');
     const cors = corsHeaders(allowList, origin);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
 
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: cors });
     }
 
-    if (path === '/' || path === '/health' || path === '/info') {
-      return jsonResponse(
-        {
-          ok: true,
-          service: 'wirestring',
-          version: VERSION,
-          hubBound: Boolean(env && env.WIRESTRING_HUB),
-          originLocked: allowList !== null,
-          allowedOrigins: allowList,
-          endpoints: ['GET /ws', 'GET /poll', 'POST /send', 'GET /health']
-        },
-        200,
-        cors
-      );
+    const db = env && env.WIRESTRING_DB;
+
+    if (url.pathname === '/' || url.pathname === '/health') {
+      return jsonResponse({
+        ok: true,
+        service: 'wirestring',
+        version: VERSION,
+        backend: 'd1',
+        databaseBound: Boolean(db),
+        transports: ['poll'],
+        originLocked: allowList !== null,
+        allowedOrigins: allowList
+      }, 200, cors);
     }
 
-    if (allowList !== null) {
+    if (!originAllowed(allowList, origin)) {
       if (!origin) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: 'missing_origin',
-            hint:
-              'This worker only accepts specific origins. Browsers always send an Origin header; ' +
-              'curl and other non-browser clients do not. Add "*" to ALLOWED_ORIGINS if you need that.'
-          },
-          403,
-          cors
-        );
-      }
-      if (!originAllowed(allowList, origin)) {
-        return jsonResponse(
-          {
-            ok: false,
-            error: 'origin_not_allowed',
-            origin: origin,
-            allowedOrigins: allowList
-          },
-          403,
-          cors
-        );
-      }
-    }
-
-    if (path !== '/ws' && path !== '/poll' && path !== '/send') {
-      return jsonResponse({ ok: false, error: 'not_found', path: path }, 404, cors);
-    }
-
-    if (path === '/ws') {
-      const upgrade = request.headers.get('Upgrade');
-      if (!upgrade || upgrade.toLowerCase() !== 'websocket') {
-        return jsonResponse(
-          { ok: false, error: 'expected_websocket_upgrade' },
-          426,
-          cors
-        );
-      }
-    }
-
-    const namespace = env && env.WIRESTRING_HUB;
-    if (!namespace) {
-      return jsonResponse(
-        {
+        return jsonResponse({
           ok: false,
-          error: 'missing_durable_object_binding',
-          hint:
-            'Add a Durable Object binding: Settings -> Bindings -> Add -> Durable Object namespace. ' +
-            'Variable name must be WIRESTRING_HUB and the class name must be WirestringHub.'
-        },
-        500,
-        cors
-      );
+          error: 'missing_origin',
+          hint: 'This worker is locked to specific origins and this request had no Origin header. ' +
+            'A page opened with file:// sends Origin: null, so add "null" to ALLOWED_ORIGINS, ' +
+            'or use "*" while experimenting.'
+        }, 403, cors);
+      }
+      return jsonResponse({
+        ok: false,
+        error: 'origin_not_allowed',
+        origin: origin,
+        allowedOrigins: allowList,
+        hint: 'Add this exact origin to ALLOWED_ORIGINS in the worker settings.'
+      }, 403, cors);
     }
 
-    const stub = namespace.get(namespace.idFromName(HUB_NAME));
-    const response = await stub.fetch(request);
+    if (!db) {
+      return jsonResponse({
+        ok: false,
+        error: 'missing_database_binding',
+        hint: 'Create a D1 database, then add a binding named WIRESTRING_DB pointing at it ' +
+          '(Worker -> Settings -> Bindings -> Add -> D1 database).'
+      }, 500, cors);
+    }
 
-    if (path === '/ws') return response;
+    if (url.pathname === '/ws') {
+      return jsonResponse({
+        ok: false,
+        error: 'websockets_not_available',
+        hint: 'This worker uses HTTP polling, so connect without a WebSocket.'
+      }, 426, cors);
+    }
 
-    const headers = new Headers(response.headers);
-    for (const key of Object.keys(cors)) headers.set(key, cors[key]);
-    return new Response(response.body, { status: response.status, headers: headers });
+    if (url.pathname === '/poll' && request.method === 'GET') {
+      await ensureSchema(db);
+      return handlePoll(db, url, cors);
+    }
+
+    if (url.pathname === '/send') {
+      await ensureSchema(db);
+      return handleSend(db, request, url, cors);
+    }
+
+    return jsonResponse({ ok: false, error: 'not_found', path: url.pathname }, 404, cors);
   }
 };
-
-/* ------------------------------------------------------------------ *
- * the hub: one Durable Object holds every socket + every global
- * ------------------------------------------------------------------ */
-
-export class WirestringHub {
-  constructor(state, env) {
-    this.state = state;
-    this.env = env || {};
-    this.maxLog = Math.max(
-      25,
-      Number(this.env.WIRESTRING_HISTORY || DEFAULT_HISTORY) || DEFAULT_HISTORY
-    );
-    this.seq = 0;
-    this.globals = {};
-    this.rooms = {};
-    this.log = [];
-    this.pollers = {};
-    this._ready = this.state.blockConcurrencyWhile(async () => {
-      await this._load();
-    });
-  }
-
-  async _load() {
-    const storage = this.state.storage;
-    const seq = await storage.get('seq');
-    const globals = await storage.get('globals');
-    const rooms = await storage.get('rooms');
-    const log = await storage.get('log');
-    this.seq = typeof seq === 'number' ? seq : 0;
-    this.globals = globals && typeof globals === 'object' ? globals : {};
-    this.rooms = rooms && typeof rooms === 'object' ? rooms : {};
-    this.log = Array.isArray(log) ? log : [];
-  }
-
-  /* ---------------------------- routing ---------------------------- */
-
-  async fetch(request) {
-    await this._ready;
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
-
-    if (path === '/ws') return this._websocket(request, url);
-    if (path === '/poll') return this._poll(url);
-    if (path === '/send') return this._sendHttp(request, url);
-    return jsonResponse({ ok: false, error: 'not_found', path: path }, 404);
-  }
-
-  /* --------------------------- transports -------------------------- */
-
-  _websocket(request, url) {
-    const upgrade = (request.headers.get('Upgrade') || '').toLowerCase();
-    if (upgrade !== 'websocket') {
-      return jsonResponse({ ok: false, error: 'expected_websocket_upgrade' }, 426);
-    }
-
-    const clientId = clean(url.searchParams.get('client'), MAX_ID) || 'c_' + Math.random().toString(36).slice(2, 10);
-    const name = clean(url.searchParams.get('name'), MAX_NAME) || 'guest-' + clientId.slice(-4);
-    const room = clean(url.searchParams.get('room'), MAX_NAME);
-
-    // a reconnect with the same client id replaces the stale socket
-    for (const existing of this.state.getWebSockets()) {
-      const info = safeAttachment(existing);
-      if (info.clientId && info.clientId === clientId) {
-        try {
-          existing.close(4001, 'replaced');
-        } catch (err) {
-          /* already gone */
-        }
-      }
-    }
-
-    const pair = new WebSocketPair();
-    const client = pair[0];
-    const server = pair[1];
-
-    this.state.acceptWebSocket(server);
-    server.serializeAttachment({ clientId: clientId, name: name, room: room || null });
-
-    const welcome = Object.assign(
-      {
-        type: 'welcome',
-        clientId: clientId,
-        name: name,
-        room: room || null,
-        transport: 'ws'
-      },
-      this._snapshot(room || null)
-    );
-    try {
-      server.send(JSON.stringify(welcome));
-    } catch (err) {
-      /* socket already dead, nothing to do */
-    }
-
-    if (room) this._join(clientId, name, room, server);
-
-    return new Response(null, { status: 101, webSocket: client });
-  }
-
-  _poll(url) {
-    const since = parseInt(url.searchParams.get('since') || '0', 10);
-    const clientId = clean(url.searchParams.get('client'), MAX_ID);
-    const name = clean(url.searchParams.get('name'), MAX_NAME);
-    const room = clean(url.searchParams.get('room'), MAX_NAME);
-
-    if (clientId) {
-      this.pollers[clientId] = {
-        name: name || clientId,
-        room: room || null,
-        at: Date.now()
-      };
-    }
-
-    const floor = Number.isFinite(since) ? since : 0;
-    const oldest = this.log.length ? this.log[0].seq : this.seq + 1;
-    let events = this.log.filter((event) => event.seq > floor);
-    // worker-wide events (globals) have no room and always apply
-    if (room) events = events.filter((event) => !event.room || event.room === room);
-
-    return jsonResponse({
-      ok: true,
-      seq: this.seq,
-      reset: floor < oldest - 1,
-      you: clientId ? { clientId: clientId, name: name || clientId, room: room || null } : null,
-      events: events,
-      globals: this.globals,
-      rooms: this._roomList(),
-      members: this._members(room || null)
-    });
-  }
-
-  async _sendHttp(request, url) {
-    if (request.method !== 'POST') {
-      return jsonResponse({ ok: false, error: 'method_not_allowed' }, 405);
-    }
-    let body = null;
-    try {
-      body = await request.json();
-    } catch (err) {
-      return jsonResponse({ ok: false, error: 'bad_json' }, 400);
-    }
-    if (!body || typeof body !== 'object') {
-      return jsonResponse({ ok: false, error: 'bad_json' }, 400);
-    }
-
-    const clientId =
-      clean(body.client || url.searchParams.get('client'), MAX_ID) ||
-      'p_' + Math.random().toString(36).slice(2, 10);
-    const name = clean(body.name || url.searchParams.get('name'), MAX_NAME) || clientId;
-    const room = clean(body.room || url.searchParams.get('room'), MAX_NAME) || null;
-
-    const ctx = {
-      clientId: clientId,
-      name: name,
-      room: room,
-      ws: null,
-      transport: 'poll',
-      reply: null
-    };
-
-    let result;
-    try {
-      result = await this._process(body, ctx);
-    } catch (err) {
-      return jsonResponse({ ok: false, error: 'internal', detail: String((err && err.message) || err) }, 500);
-    }
-    return jsonResponse(Object.assign({ ok: true }, result || {}));
-  }
-
-  /* -------------------------- websocket API ------------------------ */
-
-  async webSocketMessage(ws, raw) {
-    await this._ready;
-    let message = null;
-    try {
-      message = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder().decode(raw));
-    } catch (err) {
-      return;
-    }
-    if (!message || typeof message !== 'object') return;
-
-    const info = safeAttachment(ws);
-    const ctx = {
-      clientId: info.clientId || 'anon',
-      name: info.name || 'anon',
-      room: info.room || null,
-      ws: ws,
-      transport: 'ws',
-      reply: (payload) => {
-        try {
-          ws.send(JSON.stringify(payload));
-        } catch (err) {
-          /* socket closed mid-reply */
-        }
-      }
-    };
-
-    try {
-      await this._process(message, ctx);
-    } catch (err) {
-      ctx.reply({ type: 'error', message: 'internal', detail: String((err && err.message) || err) });
-    }
-  }
-
-  async webSocketClose(ws, code) {
-    await this._ready;
-    if (code === 4001) return; // replaced by a reconnect, not a real departure
-    const info = safeAttachment(ws);
-    if (info.room) {
-      this._emit(
-        { type: 'system', text: (info.name || 'someone') + ' left #' + info.room },
-        info.room,
-        { persist: false }
-      );
-      this._emit(
-        { type: 'presence', room: info.room, members: this._members(info.room) },
-        info.room,
-        { persist: false }
-      );
-    }
-  }
-
-  async webSocketError(ws) {
-    await this._ready;
-    const info = safeAttachment(ws);
-    if (info.room) {
-      this._emit(
-        { type: 'presence', room: info.room, members: this._members(info.room) },
-        info.room,
-        { persist: false }
-      );
-    }
-  }
-
-  /* ---------------------------- messages --------------------------- */
-
-  async _process(message, ctx) {
-    const type = message.t || message.type;
-
-    switch (type) {
-      case 'ping': {
-        if (ctx.reply) ctx.reply({ type: 'pong', at: Date.now() });
-        return { pong: true };
-      }
-
-      case 'join':
-      case 'create': {
-        const room = clean(message.room, MAX_NAME);
-        if (!room) return { error: 'missing_room' };
-        this._join(ctx.clientId, ctx.name, room, ctx.ws);
-        ctx.room = room;
-        if (ctx.reply) {
-          ctx.reply({ type: 'joined', room: room, members: this._members(room) });
-        }
-        return { joined: room };
-      }
-
-      case 'leave': {
-        const room = clean(message.room, MAX_NAME) || ctx.room;
-        if (!room) return { error: 'missing_room' };
-        if (ctx.ws) {
-          try {
-            ctx.ws.serializeAttachment({ clientId: ctx.clientId, name: ctx.name, room: null });
-          } catch (err) {
-            /* ignore */
-          }
-        } else if (this.pollers[ctx.clientId]) {
-          this.pollers[ctx.clientId].room = null;
-        }
-        this._emit(
-          { type: 'system', text: ctx.name + ' left #' + room },
-          room,
-          { persist: false }
-        );
-        this._emit(
-          { type: 'presence', room: room, members: this._members(room) },
-          room,
-          { persist: false }
-        );
-        if (ctx.reply) ctx.reply({ type: 'left', room: room });
-        return { left: room };
-      }
-
-      case 'chat': {
-        const text = String(message.text == null ? '' : message.text).slice(0, MAX_TEXT);
-        if (!text.trim()) return { error: 'empty_message' };
-        const room = clean(message.room, MAX_NAME) || ctx.room;
-        if (!room) return { error: 'missing_room' };
-
-        if (ctx.ws) {
-          const info = safeAttachment(ctx.ws);
-          if (info.room !== room) this._join(ctx.clientId, ctx.name, room, ctx.ws, false);
-        } else {
-          this.pollers[ctx.clientId] = { name: ctx.name, room: room, at: Date.now() };
-        }
-
-        const payload = { type: 'chat', from: ctx.clientId, name: ctx.name, text: text };
-        // echo the sender's nonce so polling clients can drop their local copy
-        if (typeof message.nonce === 'string' && message.nonce) {
-          payload.nonce = message.nonce.slice(0, 64);
-        }
-        const event = this._emit(payload, room, { persist: true });
-        return { seq: event.seq };
-      }
-
-      case 'newGlobal': {
-        const name = clean(message.name, MAX_KEY);
-        if (!name) return { error: 'missing_name' };
-        if (Object.prototype.hasOwnProperty.call(this.globals, name)) {
-          if (ctx.reply) {
-            ctx.reply({ type: 'global', name: name, value: this.globals[name], created: false });
-          }
-          return { name: name, value: this.globals[name], created: false };
-        }
-        this.globals[name] = message.value === undefined ? null : message.value;
-        this._persistGlobals();
-        const event = this._emit(
-          { type: 'global', name: name, value: this.globals[name], from: ctx.clientId, created: true },
-          null,
-          { persist: true }
-        );
-        return { name: name, value: this.globals[name], created: true, seq: event.seq };
-      }
-
-      case 'setGlobal': {
-        const name = clean(message.name, MAX_KEY);
-        if (!name) return { error: 'missing_name' };
-        const existed = Object.prototype.hasOwnProperty.call(this.globals, name);
-        this.globals[name] = message.value === undefined ? null : message.value;
-        this._persistGlobals();
-        this._emit(
-          { type: 'global', name: name, value: this.globals[name], from: ctx.clientId, created: !existed },
-          null,
-          { persist: true }
-        );
-        return { name: name, value: this.globals[name] };
-      }
-
-      case 'deleteGlobal': {
-        const name = clean(message.name, MAX_KEY);
-        if (!name) return { error: 'missing_name' };
-        delete this.globals[name];
-        this._persistGlobals();
-        this._emit({ type: 'global:delete', name: name, from: ctx.clientId }, null, { persist: true });
-        return { name: name, deleted: true };
-      }
-
-      case 'getGlobal': {
-        const name = clean(message.name, MAX_KEY);
-        if (!name) return { error: 'missing_name' };
-        const exists = Object.prototype.hasOwnProperty.call(this.globals, name);
-        const value = exists ? this.globals[name] : null;
-        if (ctx.reply) {
-          ctx.reply({ type: 'global', name: name, value: value, created: false, exists: exists });
-        }
-        return { name: name, value: value };
-      }
-
-      case 'globals': {
-        if (ctx.reply) ctx.reply({ type: 'globals', globals: this.globals });
-        return { globals: this.globals };
-      }
-
-      default: {
-        if (ctx.reply) {
-          ctx.reply({ type: 'error', message: 'unknown_type', t: String(type) });
-        }
-        return { error: 'unknown_type' };
-      }
-    }
-  }
-
-  /* ----------------------------- internals ------------------------- */
-
-  _join(clientId, name, room, ws, announce) {
-    if (!this.rooms[room]) {
-      this.rooms[room] = { name: room, createdAt: Date.now(), createdBy: clientId };
-      this.state.storage.put('rooms', this.rooms).catch(() => {});
-      this._broadcast({ type: 'rooms', rooms: this._roomList() });
-    }
-
-    if (ws) {
-      try {
-        ws.serializeAttachment({ clientId: clientId, name: name, room: room });
-      } catch (err) {
-        /* ignore */
-      }
-    } else {
-      this.pollers[clientId] = { name: name, room: room, at: Date.now() };
-    }
-
-    if (announce !== false) {
-      this._emit(
-        { type: 'system', text: name + ' joined #' + room },
-        room,
-        { persist: false }
-      );
-    }
-    this._emit(
-      { type: 'presence', room: room, members: this._members(room) },
-      room,
-      { persist: false }
-    );
-  }
-
-  _emit(event, room, options) {
-    this.seq += 1;
-    const payload = Object.assign({}, event, { seq: this.seq, at: Date.now() });
-    if (room) payload.room = room;
-
-    const persist = !options || options.persist !== false;
-    if (persist) {
-      this.log.push(payload);
-      if (this.log.length > this.maxLog) {
-        this.log.splice(0, this.log.length - this.maxLog);
-      }
-      const snapshot = this.log.slice();
-      this.state.storage
-        .put({ seq: this.seq, log: snapshot })
-        .catch(() => {});
-    }
-
-    this._broadcast(payload);
-    return payload;
-  }
-
-  _broadcast(payload) {
-    const data = JSON.stringify(payload);
-    for (const ws of this.state.getWebSockets()) {
-      const info = safeAttachment(ws);
-      if (payload.room && info.room !== payload.room) continue;
-      try {
-        ws.send(data);
-      } catch (err) {
-        /* dead socket */
-      }
-    }
-  }
-
-  _persistGlobals() {
-    this.state.storage.put('globals', this.globals).catch(() => {});
-  }
-
-  _snapshot(room) {
-    const chats = this.log.filter(
-      (event) => event.type === 'chat' && (!room || event.room === room)
-    );
-    return {
-      version: VERSION,
-      seq: this.seq,
-      globals: this.globals,
-      rooms: this._roomList(),
-      members: this._members(room || null),
-      history: chats.slice(-60)
-    };
-  }
-
-  _roomList() {
-    return Object.keys(this.rooms).map((key) => ({
-      name: key,
-      createdAt: this.rooms[key].createdAt || null,
-      members: this._members(key).length
-    }));
-  }
-
-  _members(room) {
-    const out = [];
-    const seen = {};
-    const now = Date.now();
-
-    for (const ws of this.state.getWebSockets()) {
-      const info = safeAttachment(ws);
-      if (!info.clientId || seen[info.clientId]) continue;
-      if (room && info.room !== room) continue;
-      seen[info.clientId] = true;
-      out.push({
-        clientId: info.clientId,
-        name: info.name || info.clientId,
-        transport: 'ws',
-        room: info.room || null
-      });
-    }
-
-    for (const id of Object.keys(this.pollers)) {
-      const poller = this.pollers[id];
-      if (!poller || poller.at < now - POLLER_TTL) {
-        delete this.pollers[id];
-        continue;
-      }
-      if (seen[id]) continue;
-      if (room && poller.room !== room) continue;
-      seen[id] = true;
-      out.push({
-        clientId: id,
-        name: poller.name || id,
-        transport: 'poll',
-        room: poller.room || null
-      });
-    }
-
-    return out;
-  }
-}

@@ -291,9 +291,8 @@
 
 </div>
 
-<!-- Replace USER/REPO with your GitHub account and repository name. -->
 <script
-  src="https://cdn.jsdelivr.net/gh/USER/REPO@main/wirestring.js"
+  src="https://cdn.jsdelivr.net/gh/crosmakesgames/wirestringjs@main/wirestring.js"
   onerror="window.__wsCdnFailed = true;"></script>
 <script>
   // If the CDN copy is unreachable, try a copy of wirestring.js next to this file.
@@ -351,8 +350,12 @@
 
   var params = new URLSearchParams(window.location.search);
 
+  // Put your worker URL here and the page connects on load, no form needed.
+  //   var WORKER_URL = 'https://wirestring.your-subdomain.workers.dev';
+  var WORKER_URL = '';
+
   els.workerUrl.value =
-    params.get('worker') || read('wirestring.worker') || '';
+    params.get('worker') || WORKER_URL || read('wirestring.worker') || '';
   els.roomName.value =
     params.get('room') || read('wirestring.room') || 'lobby';
   els.displayName.value =
@@ -694,7 +697,7 @@
     try { window.wirestring.disconnect(); } catch (err) { /* nothing to do */ }
   });
 
-  if (els.workerUrl.value && params.get('auto') === '1') {
+  if (els.workerUrl.value && (WORKER_URL || params.get('auto') === '1')) {
     connect();
   }
 })();
